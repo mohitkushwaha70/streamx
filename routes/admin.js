@@ -423,6 +423,92 @@ router.get('/anime/delete/:id', asyncHandler(async (req, res) => {
   res.redirect('/admin/anime');
 }));
 
+// ===== EPISODE MANAGEMENT (durable D1 storage) =====
+function getEpisodeParent(contentId) {
+  const item = db.content.findById(contentId);
+  if (!item || (item.type !== 'series' && item.type !== 'anime')) return null;
+  return item;
+}
+
+router.get('/episodes/:contentId', (req, res) => {
+  const parent = getEpisodeParent(parseInt(req.params.contentId));
+  if (!parent) return res.redirect('/admin/series');
+  res.render('admin/episodes', {
+    parent,
+    episodes: db.episodes.findByContent(parent.id),
+    backUrl: parent.type === 'anime' ? '/admin/anime' : '/admin/series'
+  });
+});
+
+router.get('/episodes/:contentId/add', (req, res) => {
+  const parent = getEpisodeParent(parseInt(req.params.contentId));
+  if (!parent) return res.redirect('/admin/series');
+  res.render('admin/episode-form', { parent, episode: null });
+});
+
+router.post('/episodes/:contentId/add', asyncHandler(async (req, res) => {
+  const parent = getEpisodeParent(parseInt(req.params.contentId));
+  if (!parent) return res.redirect('/admin/series');
+  const { title, season, number, duration, description, poster, videoUrl } = req.body;
+  if (!title || !title.trim() || !videoUrl || !videoUrl.trim()) {
+    req.session.error = 'Episode title and video URL are required.';
+    return res.redirect('/admin/episodes/' + parent.id + '/add');
+  }
+  const ep = await db.episodes.upsert(parent.id, {
+    season: parseInt(season) || 1,
+    number: parseInt(number) || 1,
+    title: title.trim(),
+    duration: duration || '',
+    description: description || '',
+    poster: poster || '',
+    video_url: videoUrl.trim(),
+  });
+  db.logs.add('content', `Episode "${ep.title}" added to ${parent.title}`, req.session.user.name);
+  req.session.success = 'Episode saved successfully!';
+  res.redirect('/admin/episodes/' + parent.id);
+}));
+
+router.get('/episodes/:contentId/edit/:id', (req, res) => {
+  const parent = getEpisodeParent(parseInt(req.params.contentId));
+  const episode = parent ? db.episodes.findById(parseInt(req.params.id)) : null;
+  if (!parent || !episode || episode.content_id !== parent.id) return res.redirect('/admin/episodes/' + (parent ? parent.id : ''));
+  res.render('admin/episode-form', { parent, episode });
+});
+
+router.post('/episodes/:contentId/edit/:id', asyncHandler(async (req, res) => {
+  const parent = getEpisodeParent(parseInt(req.params.contentId));
+  const episode = parent ? db.episodes.findById(parseInt(req.params.id)) : null;
+  if (!parent || !episode || episode.content_id !== parent.id) return res.redirect('/admin/episodes/' + (parent ? parent.id : ''));
+  const { title, season, number, duration, description, poster, videoUrl } = req.body;
+  if (!title || !title.trim()) {
+    req.session.error = 'Episode title is required.';
+    return res.redirect('/admin/episodes/' + parent.id + '/edit/' + episode.id);
+  }
+  await db.episodes.upsert(parent.id, {
+    season: parseInt(season) || episode.season,
+    number: parseInt(number) || episode.number,
+    title: title.trim(),
+    duration: duration || '',
+    description: description || '',
+    poster: poster || '',
+    video_url: (typeof videoUrl !== 'undefined' && videoUrl !== '') ? videoUrl.trim() : episode.video_url,
+  });
+  db.logs.add('content', `Episode "${title}" updated`, req.session.user.name);
+  req.session.success = 'Episode updated successfully!';
+  res.redirect('/admin/episodes/' + parent.id);
+}));
+
+router.get('/episodes/:contentId/delete/:id', asyncHandler(async (req, res) => {
+  const parent = getEpisodeParent(parseInt(req.params.contentId));
+  const episode = parent ? db.episodes.findById(parseInt(req.params.id)) : null;
+  if (parent && episode && episode.content_id === parent.id) {
+    await db.episodes.delete(episode.id);
+    db.logs.add('content', `Episode "${episode.title}" deleted`, req.session.user.name);
+    req.session.success = 'Episode deleted!';
+  }
+  res.redirect('/admin/episodes/' + (parent ? parent.id : ''));
+}));
+
 router.get('/payments', (req, res) => {
   const allUsers = db.users.getAll();
   const allPayments = db.payments.getAll();

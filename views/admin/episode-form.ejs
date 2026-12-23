@@ -1,0 +1,54 @@
+<%- include('../partials/header', { pageTitle: episode ? 'Edit Episode' : 'Add Episode' }) %>
+
+<div class="admin-layout">
+  <%- include('../partials/admin-sidebar') %>
+  <main class="admin-main">
+    <div class="admin-header">
+      <h1><%= episode ? 'Edit' : 'Add New' %> Episode - <%= displayTitle(parent.title) %></h1>
+      <a href="/admin/episodes/<%= parent.id %>" class="btn btn-outline">Back</a>
+    </div>
+
+    <% if (error) { %><div class="alert alert-error"><%= error %></div><% } %>
+
+    <div class="admin-card">
+      <form method="POST" action="<%= episode ? '/admin/episodes/' + parent.id + '/edit/' + episode.id : '/admin/episodes/' + parent.id + '/add' %>" class="admin-form">
+        <div class="form-grid">
+          <div class="form-group">
+            <label>Season *</label>
+            <input type="number" name="season" class="form-input" min="1" value="<%= episode ? episode.season : 1 %>" required>
+          </div>
+          <div class="form-group">
+            <label>Episode Number *</label>
+            <input type="number" name="number" class="form-input" min="1" value="<%= episode ? episode.number : 1 %>" required>
+          </div>
+        </div>
+        <div class="form-grid">
+          <div class="form-group">
+            <label>Episode Title *</label>
+            <input type="text" name="title" class="form-input" value="<%= episode ? episode.title : '' %>" required>
+          </div>
+          <div class="form-group">
+            <label>Duration</label>
+            <input type="text" name="duration" class="form-input" value="<%= episode ? episode.duration : '' %>" placeholder="e.g. 24m">
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Description</label>
+          <textarea name="description" class="form-input" rows="3"><%= episode ? episode.description : '' %></textarea>
+        </div>
+        <div class="form-group">
+          <label>Thumbnail / Poster URL</label>
+          <input type="url" name="poster" class="form-input" value="<%= episode ? episode.poster : '' %>" placeholder="https://...">
+        </div>
+        <div class="form-group">
+          <label>Video URL *</label>
+          <input type="url" name="videoUrl" class="form-input" value="<%= episode ? episode.video_url : '' %>" placeholder="YouTube URL, MP4 link, or any video URL" required>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary btn-lg"><%= episode ? 'Update Episode' : 'Add Episode' %></button>
+          <a href="/admin/episodes/<%= parent.id %>" class="btn btn-outline btn-lg">Cancel</a>
+        </div>
+      </form>
+    </div>
+  </main>
+</div>

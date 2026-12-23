@@ -634,6 +634,21 @@ const episodes = {
     const mongo = getMongo();
     if (mongo) mongo.syncEpisode(ep, contentId).catch(() => {});
     return ep;
+  },
+  findById(id) {
+    return mem.episodes.find(e => e.id === Number(id)) || null;
+  },
+  async delete(id) {
+    const idx = mem.episodes.findIndex(e => e.id === Number(id));
+    if (idx === -1) return;
+    const removed = mem.episodes[idx];
+    mem.episodes.splice(idx, 1);
+    try {
+      await persistCritical('episode.delete');
+    } catch (e) {
+      mem.episodes.splice(idx, 0, removed);
+      throw e;
+    }
   }
 };
 

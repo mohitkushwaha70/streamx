@@ -88,10 +88,11 @@ app.use(express.static(PUBLIC_DIR, { maxAge: '30d', etag: true, immutable: true 
 app.use(express.urlencoded({ extended: true, limit: '5mb' }));
 app.use(express.json({ limit: '5mb' }));
 app.use(cookieParser());
-const SESSION_SECRET = process.env.SESSION_SECRET || process.env.session_secret || 'prmovies_internal_secret_2026';
+const SESSION_SECRET = envBridge.SESSION_SECRET || process.env.SESSION_SECRET || process.env.session_secret || 'prmovies_internal_secret_2026';
 const MongoStore = require('connect-mongo');
 const _Store = MongoStore.MongoStore || MongoStore;
-const MongoURL = process.env.MONGODB_URI || process.env.MONGO_URL || '';
+const MongoURL = envBridge.MONGODB_URI || envBridge.MONGO_URL || envBridge.DATABASE_URL || envBridge.MONGODB_URL ||
+  process.env.MONGODB_URI || process.env.MONGO_URL || process.env.DATABASE_URL || process.env.MONGODB_URL || '';
 const sessionStore = MongoURL
   ? _Store.create({ mongoUrl: MongoURL, collectionName: 'sessions', ttl: 86400 })
   : new session.MemoryStore();

@@ -24,6 +24,151 @@ function getMongo() {
 let _ready = false;
 let _nextId = { users: 1, content: 1, episodes: 1, comments: 1, payments: 1, logs: 1, watchlist: 1, continue_watching: 1 };
 
+// ---- Durable persistence (Cloudflare D1) ----
+// D1 is already bound in wrangler.jsonc as DB. We use a small KV table so we can
+// persist without destructive schema migrations. This prevents data loss when
+// MongoDB is unavailable in Workers or when isolates restart.
+const D1_STATE_KEYS = ['users', 'content', 'episodes', 'watchlist', 'continueWatching', 'videoConfigs', 'payments', 'comments', 'logs', 'settings', 'otp', 'userLikes', '_nextId'];
+let _d1Ready = false;
+let _d1InitPromise = null;
+let _durableSourceLoaded = false; // true when D1 meaningful state loaded OR Mongo loaded successfully
+let _d1HasAnyState = false;
+let _stateMeta = { mongoImported: false, mongoImportPending: false };
+
+function getD1() {
+  try {
+    const envBridge = require('./env-bridge.cjs');
+    const db = envBridge.DB || (typeof globalThis !== 'undefined' && globalThis.__env && globalThis.__env.DB);
+    if (db && typeof db.prepare === 'function') return db;
+  } catch (e) {}
+  return null;
+}
+
+async function ensureD1() {
+  const d1 = getD1();
+  if (!d1) return null;
+  if (_d1Ready) return d1;
+  if (_d1InitPromise) return _d1InitPromise;
+  _d1InitPromise = (async () => {
+    try {
+      await d1.prepare("CREATE TABLE IF NOT EXISTS app_store (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)").run();
+      _d1Ready = true;
+      return d1;
+    } catch (e) {
+      console.error('[D1] init failed:', e.message);
+      return null;
+    } finally {
+      _d1InitPromise = null;
+    }
+  })();
+  return _d1InitPromise;
+}
+
+function serializeState() {
+  const out = { _meta: { ..._stateMeta, savedAt: new Date().toISOString() } };
+  for (const k of D1_STATE_KEYS) {
+    if (k === '_nextId') out[k] = _nextId;
+    else if (k === 'videoConfigs') out[k] = Array.from(mem.videoConfigs.entries());
+    else if (k === 'settings') out[k] = Array.from(mem.settings.entries());
+    else out[k] = mem[k];
+  }
+  return out;
+}
+
+function hasMeaningfulState(state) {
+  if (!state || typeof state !== 'object') return false;
+  const contentCount = Array.isArray(state.content) ? state.content.length : 0;
+  const episodeCount = Array.isArray(state.episodes) ? state.episodes.length : 0;
+  const users = Array.isArray(state.users) ? state.users : [];
+  const nonSeedUsers = users.filter(u => !(u && u.role === 'admin' && (u.email === 'admin@prmovies.com' || u.id === 1)));
+  return contentCount > 0 || episodeCount > 0 || nonSeedUsers.length > 0;
+}
+
+async function loadFromD1() {
+  const d1 = await ensureD1();
+  if (!d1) return false;
+  try {
+    const rows = await d1.prepare("SELECT key, value FROM app_store WHERE key IN ('state_v1')").all();
+    const row = rows && rows.results && rows.results[0];
+    if (!row || !row.value) return false;
+    _d1HasAnyState = true;
+    const state = JSON.parse(row.value);
+    if (!state || typeof state !== 'object') return false;
+    if (state._meta && typeof state._meta === 'object') {
+      _stateMeta = { mongoImported: !!state._meta.mongoImported, mongoImportPending: !!state._meta.mongoImportPending };
+    }
+    if (!hasMeaningfulState(state)) {
+      console.warn('[D1] Found app_store state but it has no meaningful content; ignoring to avoid blocking Mongo import');
+      return false;
+    }
+    for (const k of D1_STATE_KEYS) {
+      if (!(k in state)) continue;
+      if (k === '_nextId' && state[k] && typeof state[k] === 'object') {
+        _nextId = { ..._nextId, ...state[k] };
+      } else if (k === 'videoConfigs') {
+        mem.videoConfigs = new Map(Array.isArray(state[k]) ? state[k] : []);
+      } else if (k === 'settings') {
+        mem.settings = new Map(Array.isArray(state[k]) ? state[k] : []);
+      } else if (Array.isArray(state[k])) {
+        mem[k] = state[k];
+      }
+    }
+    _durableSourceLoaded = true;
+    console.log('[D1] Loaded persisted state');
+    return true;
+  } catch (e) {
+    console.error('[D1] load failed:', e.message);
+    return false;
+  }
+}
+
+async function persistToD1() {
+  const d1 = await ensureD1();
+  if (!d1) return false;
+  if (IS_WORKERS && !_durableSourceLoaded && !_d1HasAnyState) {
+    // Safety: never create the first D1 state from an empty/unverified runtime.
+    // D1 and Mongo reads remain available; writes fail loudly instead of silently losing data.
+    throw new Error('Durable storage not initialized: historical Mongo data unavailable and D1 has no verified state. Upload blocked for data safety.');
+  }
+  const now = new Date().toISOString();
+  const value = JSON.stringify(serializeState());
+  await d1.prepare("INSERT INTO app_store(key,value,updated_at) VALUES(?1,?2,?3) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at")
+    .bind('state_v1', value, now).run();
+  _d1HasAnyState = true;
+  return true;
+}
+
+async function persistCritical(reason) {
+  const errors = [];
+  let d1ok = false;
+  try { d1ok = await persistToD1(); } catch (e) { errors.push('D1: ' + e.message); }
+  // Best-effort Mongo sync as secondary durable store when configured.
+  try {
+    const mongo = getMongo();
+    if (mongo && typeof mongo.getDb === 'function') {
+      const mdb = await mongo.getDb();
+      if (mdb) {
+        // no-op here; individual sync calls already attempted. Full sync is handled by init safety net.
+      }
+    }
+  } catch (e) {
+    // do not fail D1-persisted writes because Mongo is unavailable
+  }
+  if (!d1ok) {
+    const mongo = getMongo();
+    let mongoOk = false;
+    try { mongoOk = !!(mongo && await mongo.getDb()); } catch (e) {}
+    if (!mongoOk) {
+      if (IS_WORKERS) {
+        throw new Error('Durable save failed (' + (reason || 'write') + ')' + (errors.length ? ': ' + errors.join('; ') : ''));
+      }
+      // Local/non-worker dev fallback: keep in-memory behavior when no durable store is configured.
+      console.warn('[DB] No durable store configured for', reason || 'write', '- using in-memory only');
+    }
+  }
+  return true;
+}
+
 // In-memory stores (snake_case shapes, matching route expectations)
 const mem = {
   users: [],
@@ -80,6 +225,15 @@ function contentFromDoc(d) {
 }
 
 async function init() {
+  let d1Loaded = false;
+  // 1) Load durable local/edge state from D1 when available (Cloudflare Workers).
+  try {
+    d1Loaded = await loadFromD1();
+  } catch (e) {
+    console.error('[DB] D1 load error:', e.message);
+  }
+
+  // 2) Load from MongoDB when available (primary external DB).
   const mongo = getMongo();
   let connected = false;
   try {
@@ -87,14 +241,28 @@ async function init() {
     if (mdb) connected = true;
   } catch(e) { console.error('[DB] MongoDB connection failed at init:', e.message); }
 
-  // Even if Mongo is temporarily down, ensure in-memory has at least the seeded admin
   if (connected) {
     try {
-      await fillFromMongo();
+      // If D1 already has meaningful state, do not overwrite it blindly with Mongo.
+      // This prevents duplicate/conflicting imports. If D1 is empty, import Mongo once and warm D1.
+      const hasD1State = d1Loaded && (mem.content.length || mem.episodes.length || mem.users.some(u => !(u && u.role === 'admin' && (u.email === 'admin@prmovies.com' || u.id === 1))));
+      if (!hasD1State) {
+        await fillFromMongo();
+        _durableSourceLoaded = true;
+        // Warm D1 with Mongo state for durable Workers reads (non-destructive).
+        try { await persistToD1(); _d1HasAnyState = true; } catch (e) { console.error('[DB] D1 warmup failed:', e.message); }
+      } else {
+        _durableSourceLoaded = true;
+      }
     } catch(e) { console.error('[DB] fillFromMongo error:', e.message); }
+  } else if (IS_WORKERS && !d1Loaded) {
+    // Safety: do not initialize/persist an empty production state when D1 has no data
+    // and Mongo is unavailable. This avoids locking in an empty DB.
+    console.error('[DB] SAFETY: No durable state loaded (D1 empty/unavailable and Mongo unavailable). Refusing to persist empty state.');
   }
 
   seedAdmin();
+  // Do NOT auto-persist seeded/empty state. Real mutations will persist via persistCritical().
 
   // Periodic safety net: push in-memory to Mongo every 3 min (Node only; Workers has no long-lived timers)
   if (!IS_WORKERS) {
@@ -192,13 +360,7 @@ function seedAdmin() {
   const adminPass = process.env.ADMIN_PASSWORD || 'mohit8287819409.0';
   const existing = mem.users.find(u => u.email && u.email.toLowerCase() === adminEmail);
   if (existing) {
-    // Keep stored admin password in sync with ADMIN_PASSWORD env (drives login)
-    const changed = bcrypt.compareSync(adminPass, existing.password) === false;
-    if (changed) {
-      existing.password = bcrypt.hashSync(adminPass, 10);
-      try { getMongo()?.syncUser(existing).catch(() => {}); } catch(e) {}
-      console.log('[DB] Updated admin password from env');
-    }
+    // Preserve existing admin accounts exactly as stored in production data.
     return;
   }
   const hash = bcrypt.hashSync(adminPass, 10);
@@ -209,7 +371,6 @@ function seedAdmin() {
     banned: 0, joined_at: now, last_active: now, watch_time: 0, devices: 1,
   };
   mem.users.push(admin);
-  try { getMongo()?.syncUser(admin).catch(() => {}); } catch(e) {}
   console.log('[DB] Seeded admin user');
 }
 
@@ -335,12 +496,28 @@ const content = {
   async delete(id) {
     const idx = mem.content.findIndex(c => c.id === Number(id));
     if (idx === -1) return;
+    const removed = mem.content[idx];
+    const removedEpisodes = mem.episodes.filter(e => e.content_id === Number(id));
+    const removedWatchlist = mem.watchlist.filter(w => w.content_id === Number(id));
+    const removedComments = mem.comments.filter(c => c.content_id === Number(id));
+    const removedLikes = mem.userLikes.filter(l => l.content_id === Number(id));
     mem.content.splice(idx, 1);
     mem.episodes = mem.episodes.filter(e => e.content_id !== Number(id));
     mem.watchlist = mem.watchlist.filter(w => w.content_id !== Number(id));
     mem.comments = mem.comments.filter(c => c.content_id !== Number(id));
     mem.userLikes = mem.userLikes.filter(l => l.content_id !== Number(id));
     cacheClear('content');
+    try {
+      await persistCritical('content.delete');
+    } catch (e) {
+      mem.content.splice(idx, 0, removed);
+      mem.episodes.push(...removedEpisodes);
+      mem.watchlist.push(...removedWatchlist);
+      mem.comments.push(...removedComments);
+      mem.userLikes.push(...removedLikes);
+      cacheClear('content');
+      throw e;
+    }
     const mongo = getMongo();
     if (mongo) await mongo.deleteContent(id).catch(() => {});
   },
@@ -374,6 +551,14 @@ const content = {
     };
     mem.content.push(item);
     cacheClear('content');
+    try {
+      await persistCritical('content.create');
+    } catch (e) {
+      // Roll back in-memory insert so admin does not see fake-saved content.
+      mem.content = mem.content.filter(c => c.id !== item.id);
+      cacheClear('content');
+      throw e;
+    }
     const mongo = getMongo();
     if (mongo) await mongo.syncContent(item).catch(() => {});
     return item.id;
@@ -381,6 +566,7 @@ const content = {
   async update(id, data) {
     const src = mem.content.find(c => c.id === Number(id));
     if (!src) return;
+    const before = { ...src };
     for (const [k, v] of Object.entries(data)) {
       if (k === 'id' || v === undefined) continue;
       if (k === 'genres') { src.genres = Array.isArray(v) ? v : []; continue; }
@@ -388,6 +574,13 @@ const content = {
     }
     src.updated_at = new Date().toISOString();
     cacheClear('content');
+    try {
+      await persistCritical('content.update');
+    } catch (e) {
+      Object.assign(src, before);
+      cacheClear('content');
+      throw e;
+    }
     const mongo = getMongo();
     if (mongo) await mongo.syncContent(src).catch(() => {});
   }
@@ -414,9 +607,12 @@ const episodes = {
   find(contentId, season, number) {
     return mem.episodes.find(e => e.content_id === Number(contentId) && e.season === Number(season) && e.number === Number(number)) || null;
   },
-  upsert(contentId, data) {
+  async upsert(contentId, data) {
     let ep = this.find(contentId, data.season, data.number);
+    let before = null;
+    let created = false;
     if (ep) {
+      before = { ...ep };
       ['title', 'duration', 'description', 'poster', 'air_date', 'rating', 'video_url'].forEach(k => { if (data[k] !== undefined) ep[k] = data[k]; });
     } else {
       ep = {
@@ -426,6 +622,14 @@ const episodes = {
         created_at: new Date().toISOString(),
       };
       mem.episodes.push(ep);
+      created = true;
+    }
+    try {
+      await persistCritical('episode.upsert');
+    } catch (e) {
+      if (created) mem.episodes = mem.episodes.filter(x => x.id !== ep.id);
+      else if (before) Object.assign(ep, before);
+      throw e;
     }
     const mongo = getMongo();
     if (mongo) mongo.syncEpisode(ep, contentId).catch(() => {});
@@ -507,6 +711,7 @@ const videoConfigs = {
   },
   set(tmdbId, data) {
     mem.videoConfigs.set(Number(tmdbId), { tmdb_id: Number(tmdbId), ...data, sources: data.sources || {} });
+    if (IS_WORKERS) return;
     (async () => {
       try {
         const db2 = await getMongo()?.getDb();
@@ -516,6 +721,7 @@ const videoConfigs = {
   },
   remove(tmdbId) {
     mem.videoConfigs.delete(Number(tmdbId));
+    if (IS_WORKERS) return;
     (async () => {
       try {
         const db2 = await getMongo()?.getDb();

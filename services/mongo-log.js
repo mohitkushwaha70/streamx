@@ -1,21 +1,29 @@
 const { MongoClient } = require('mongodb');
+const envBridge = require('./env-bridge.cjs');
+const { IS_WORKERS } = require('./runtime');
 
-const MONGO_URI = process.env.MONGODB_URI || process.env.MONGO_URL || '';
-if (!MONGO_URI) {
-  console.error('[MongoDB] WARNING: MONGODB_URI env var is not set! MongoDB will not connect.');
+function getMongoUri() {
+  return envBridge.MONGODB_URI || envBridge.MONGO_URL || envBridge.DATABASE_URL || envBridge.MONGODB_URL ||
+    process.env.MONGODB_URI || process.env.MONGO_URL || process.env.DATABASE_URL || process.env.MONGODB_URL || '';
 }
 let client = null;
 let _db = null;
 let _connected = false;
 let _connecting = null;
+let _lastUri = '';
 
 async function getDb() {
-  if (_db) return _db;
+  const uri = getMongoUri();
+  if (!uri) {
+    return null;
+  }
+  if (_db && _lastUri === uri) return _db;
   // Prevent concurrent connections
-  if (_connecting) { await _connecting; return _db; }
+  if (_connecting) { await _connecting; return _db && _lastUri === uri ? _db : null; }
   _connecting = (async () => {
     try {
-      client = new MongoClient(MONGO_URI, {
+      if (client) { try { await client.close(); } catch (e) {} client = null; _db = null; }
+      client = new MongoClient(uri, {
         serverSelectionTimeoutMS: 15000,
         connectTimeoutMS: 15000,
         socketTimeoutMS: 30000,
@@ -23,11 +31,13 @@ async function getDb() {
       await client.connect();
       _db = client.db('prmovies');
       _connected = true;
+      _lastUri = uri;
       console.log('[MongoDB] Connected');
     } catch (err) {
       _connected = false;
       console.error('[MongoDB] Connection failed:', err.message);
       _db = null;
+      _lastUri = '';
     }
     _connecting = null;
     return _db;
@@ -38,6 +48,9 @@ async function getDb() {
 function isConnected() { return _connected; }
 
 async function retryOp(fn, retries = 5) {
+  // On Cloudflare Workers, MongoDB is READ-ONLY (one-time historical import source).
+  // All new uploads and edits go exclusively to D1 so historical Mongo records are never modified.
+  if (IS_WORKERS) return true;
   for (let i = 0; i <= retries; i++) {
     try {
       await fn();

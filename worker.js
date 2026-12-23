@@ -14,9 +14,13 @@ export default {
       if (env) {
         for (const key of Object.keys(env)) {
           try {
-            envBridge[key] = String(env[key]);
+            const val = env[key];
+            envBridge[key] = val;
+            if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+              process.env[key] = String(val);
+            }
           } catch (e) {
-            // skip non-stringable bindings
+            // skip non-bindable values
           }
         }
       }

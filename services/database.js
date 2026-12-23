@@ -24,16 +24,41 @@ function getMongo() {
 let _ready = false;
 let _nextId = { users: 1, content: 1, episodes: 1, comments: 1, payments: 1, logs: 1, watchlist: 1, continue_watching: 1 };
 
-// ---- Durable persistence (Cloudflare D1) ----
-// D1 is already bound in wrangler.jsonc as DB. We use a small KV table so we can
-// persist without destructive schema migrations. This prevents data loss when
-// MongoDB is unavailable in Workers or when isolates restart.
+// ---- Durable persistence (Cloudflare D1, per-record atomic) ----
+// D1 is already bound in wrangler.jsonc as DB. Each content/episode/user row is
+// stored individually in D1 with atomic upserts + an atomic ID counter. This
+// avoids the whole-state snapshot lost-update problem: simultaneous uploads
+// write different primary keys and never overwrite each other.
+// All schema changes are CREATE TABLE IF NOT EXISTS (non-destructive).
 const D1_STATE_KEYS = ['users', 'content', 'episodes', 'watchlist', 'continueWatching', 'videoConfigs', 'payments', 'comments', 'logs', 'settings', 'otp', 'userLikes', '_nextId'];
+const D1_SCHEMA = [
+  "CREATE TABLE IF NOT EXISTS app_content (id INTEGER PRIMARY KEY, type TEXT NOT NULL, data TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS app_episodes (id INTEGER PRIMARY KEY, content_id INTEGER NOT NULL, data TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS app_users (id INTEGER PRIMARY KEY, data TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS app_counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS app_kv (key TEXT PRIMARY KEY, data TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS app_store (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)"
+];
 let _d1Ready = false;
 let _d1InitPromise = null;
-let _durableSourceLoaded = false; // true when D1 meaningful state loaded OR Mongo loaded successfully
+let _durableSourceLoaded = false; // true when D1 has verified rows OR Mongo loaded successfully
 let _d1HasAnyState = false;
-let _stateMeta = { mongoImported: false, mongoImportPending: false };
+
+// In-memory stores (snake_case shapes, matching route expectations)
+const mem = {
+  users: [],
+  content: [],
+  episodes: [],
+  watchlist: [],
+  continueWatching: [],
+  videoConfigs: new Map(),   // key: tmdb_id
+  payments: [],
+  comments: [],
+  logs: [],
+  settings: new Map(),       // key
+  otp: [],
+  userLikes: [],             // {user_id, content_id, type}
+};
 
 function getD1() {
   try {
@@ -51,7 +76,7 @@ async function ensureD1() {
   if (_d1InitPromise) return _d1InitPromise;
   _d1InitPromise = (async () => {
     try {
-      await d1.prepare("CREATE TABLE IF NOT EXISTS app_store (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)").run();
+      for (const sql of D1_SCHEMA) await d1.prepare(sql).run();
       _d1Ready = true;
       return d1;
     } catch (e) {
@@ -64,17 +89,6 @@ async function ensureD1() {
   return _d1InitPromise;
 }
 
-function serializeState() {
-  const out = { _meta: { ..._stateMeta, savedAt: new Date().toISOString() } };
-  for (const k of D1_STATE_KEYS) {
-    if (k === '_nextId') out[k] = _nextId;
-    else if (k === 'videoConfigs') out[k] = Array.from(mem.videoConfigs.entries());
-    else if (k === 'settings') out[k] = Array.from(mem.settings.entries());
-    else out[k] = mem[k];
-  }
-  return out;
-}
-
 function hasMeaningfulState(state) {
   if (!state || typeof state !== 'object') return false;
   const contentCount = Array.isArray(state.content) ? state.content.length : 0;
@@ -84,106 +98,182 @@ function hasMeaningfulState(state) {
   return contentCount > 0 || episodeCount > 0 || nonSeedUsers.length > 0;
 }
 
+function applyStateSnapshot(state) {
+  for (const k of D1_STATE_KEYS) {
+    if (!(k in state)) continue;
+    if (k === '_nextId' && state[k] && typeof state[k] === 'object') {
+      _nextId = { ..._nextId, ...state[k] };
+    } else if (k === 'videoConfigs') {
+      mem.videoConfigs = new Map(Array.isArray(state[k]) ? state[k] : []);
+    } else if (k === 'settings') {
+      mem.settings = new Map(Array.isArray(state[k]) ? state[k] : []);
+    } else if (Array.isArray(state[k])) {
+      mem[k] = state[k];
+    }
+  }
+}
+
+function serializeState() {
+  const out = { _meta: { savedAt: new Date().toISOString() } };
+  for (const k of D1_STATE_KEYS) {
+    if (k === '_nextId') out[k] = _nextId;
+    else if (k === 'videoConfigs') out[k] = Array.from(mem.videoConfigs.entries());
+    else if (k === 'settings') out[k] = Array.from(mem.settings.entries());
+    else out[k] = mem[k];
+  }
+  return out;
+}
+
+// Atomic D1 statements for individual records
+function stmtUpsertContent(d1, item) {
+  return d1.prepare("INSERT INTO app_content(id,type,data) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET type=excluded.type, data=excluded.data")
+    .bind(item.id, item.type || 'movie', JSON.stringify(item));
+}
+function stmtUpsertEpisode(d1, ep) {
+  return d1.prepare("INSERT INTO app_episodes(id,content_id,data) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET content_id=excluded.content_id, data=excluded.data")
+    .bind(ep.id, ep.content_id, JSON.stringify(ep));
+}
+function stmtUpsertUser(d1, u) {
+  return d1.prepare("INSERT INTO app_users(id,data) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data")
+    .bind(u.id, JSON.stringify(u));
+}
+function stmtBumpCounter(d1, name, id) {
+  return d1.prepare("INSERT INTO app_counters(name,value) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET value=MAX(value,excluded.value)")
+    .bind(name, Number(id) || 0);
+}
+function stmtAllocCounter(d1, name) {
+  return d1.prepare("INSERT INTO app_counters(name,value) VALUES(?1,1) ON CONFLICT(name) DO UPDATE SET value=value+1 RETURNING value")
+    .bind(name);
+}
+
+// One-time, idempotent import of full state into per-record D1 tables (used for historical Mongo import / legacy state_v1)
+async function importStateToD1(d1, state) {
+  const stmts = [];
+  const collections = [
+    ['content', 'app_content', c => [c.id, c.type || 'movie', JSON.stringify(c)]],
+    ['episodes', 'app_episodes', e => [e.id, e.content_id, JSON.stringify(e)]],
+    ['users', 'app_users', u => [u.id, JSON.stringify(u)]]
+  ];
+  for (const [key, table, toRow] of collections) {
+    const arr = Array.isArray(state[key]) ? state[key] : [];
+    for (const item of arr) {
+      const params = toRow(item);
+      const placeholders = params.map(() => '?').join(',');
+      stmts.push(d1.prepare(`INSERT OR IGNORE INTO ${table} VALUES(${placeholders})`).bind(...params));
+    }
+  }
+  const kv = {
+    watchlist: state.watchlist || [], continueWatching: state.continueWatching || [],
+    videoConfigs: Array.isArray(state.videoConfigs) ? state.videoConfigs : [],
+    payments: state.payments || [], comments: state.comments || [], logs: state.logs || [],
+    settings: Array.isArray(state.settings) ? state.settings : [],
+    otp: state.otp || [], userLikes: state.userLikes || []
+  };
+  for (const [k, v] of Object.entries(kv)) {
+    stmts.push(d1.prepare("INSERT OR IGNORE INTO app_kv(key,data) VALUES(?1,?2)").bind(k, JSON.stringify(v)));
+  }
+  const counters = {
+    users: 'users', content: 'content', episodes: 'episodes', comments: 'comments',
+    payments: 'payments', logs: 'logs', watchlist: 'watchlist', continue_watching: 'continueWatching'
+  };
+  for (const [counterName, stateKey] of Object.entries(counters)) {
+    const arr = stateKey === 'continueWatching' ? (state.continueWatching || []) : (state[stateKey] || []);
+    let max = 0;
+    arr.forEach(x => { if (x && x.id && x.id > max) max = x.id; });
+    if (max > 0) stmts.push(stmtBumpCounter(d1, counterName, max));
+  }
+  for (let i = 0; i < stmts.length; i += 40) {
+    await d1.batch(stmts.slice(i, i + 40));
+  }
+}
+
 async function loadFromD1() {
   const d1 = await ensureD1();
   if (!d1) return false;
   try {
-    const rows = await d1.prepare("SELECT key, value FROM app_store WHERE key IN ('state_v1')").all();
-    const row = rows && rows.results && rows.results[0];
-    if (!row || !row.value) return false;
-    _d1HasAnyState = true;
-    const state = JSON.parse(row.value);
-    if (!state || typeof state !== 'object') return false;
-    if (state._meta && typeof state._meta === 'object') {
-      _stateMeta = { mongoImported: !!state._meta.mongoImported, mongoImportPending: !!state._meta.mongoImportPending };
+    const [cRows, eRows, uRows, kvRows, counterRows] = await Promise.all([
+      d1.prepare("SELECT id,type,data FROM app_content").all(),
+      d1.prepare("SELECT id,content_id,data FROM app_episodes").all(),
+      d1.prepare("SELECT id,data FROM app_users").all(),
+      d1.prepare("SELECT key,data FROM app_kv").all(),
+      d1.prepare("SELECT name,value FROM app_counters").all(),
+    ]);
+    _d1HasAnyState = !!(cRows.results?.length || eRows.results?.length || uRows.results?.length || kvRows.results?.length);
+    mem.content = (cRows.results || []).map(r => JSON.parse(r.data));
+    mem.episodes = (eRows.results || []).map(r => JSON.parse(r.data));
+    mem.users = (uRows.results || []).map(r => JSON.parse(r.data));
+    for (const r of (kvRows.results || [])) {
+      const val = JSON.parse(r.data);
+      if (r.key === 'videoConfigs') mem.videoConfigs = new Map(Array.isArray(val) ? val : []);
+      else if (r.key === 'settings') mem.settings = new Map(Array.isArray(val) ? val : []);
+      else if (Array.isArray(val)) mem[r.key] = val;
     }
-    if (!hasMeaningfulState(state)) {
-      console.warn('[D1] Found app_store state but it has no meaningful content; ignoring to avoid blocking Mongo import');
-      return false;
+    for (const r of (counterRows.results || [])) {
+      if (r.name in _nextId) _nextId[r.name] = Math.max(_nextId[r.name], Number(r.value) || 0);
     }
-    for (const k of D1_STATE_KEYS) {
-      if (!(k in state)) continue;
-      if (k === '_nextId' && state[k] && typeof state[k] === 'object') {
-        _nextId = { ..._nextId, ...state[k] };
-      } else if (k === 'videoConfigs') {
-        mem.videoConfigs = new Map(Array.isArray(state[k]) ? state[k] : []);
-      } else if (k === 'settings') {
-        mem.settings = new Map(Array.isArray(state[k]) ? state[k] : []);
-      } else if (Array.isArray(state[k])) {
-        mem[k] = state[k];
+    if (mem.content.length || mem.episodes.length || mem.users.some(u => u && u.role === 'admin' && u.email !== 'admin@prmovies.com')) {
+      _durableSourceLoaded = true;
+      console.log(`[D1] Loaded per-record state: ${mem.content.length} content, ${mem.episodes.length} episodes, ${mem.users.length} users`);
+      return true;
+    }
+
+    // Legacy fallback: read old single state_v1 snapshot (if any) and import it idempotently.
+    const legacy = await d1.prepare("SELECT key,value FROM app_store WHERE key='state_v1'").all();
+    const row = legacy.results && legacy.results[0];
+    if (row && row.value) {
+      const state = JSON.parse(row.value);
+      if (hasMeaningfulState(state)) {
+        applyStateSnapshot(state);
+        await importStateToD1(d1, state);
+        _durableSourceLoaded = true;
+        _d1HasAnyState = true;
+        console.log('[D1] Imported legacy state_v1 into per-record tables');
+        return true;
       }
     }
-    _durableSourceLoaded = true;
-    console.log('[D1] Loaded persisted state');
-    return true;
+    return false;
   } catch (e) {
     console.error('[D1] load failed:', e.message);
     return false;
   }
 }
 
-async function persistToD1() {
-  const d1 = await ensureD1();
-  if (!d1) return false;
+function assertDurableReady(reason) {
   if (IS_WORKERS && !_durableSourceLoaded && !_d1HasAnyState) {
-    // Safety: never create the first D1 state from an empty/unverified runtime.
-    // D1 and Mongo reads remain available; writes fail loudly instead of silently losing data.
-    throw new Error('Durable storage not initialized: historical Mongo data unavailable and D1 has no verified state. Upload blocked for data safety.');
+    throw new Error('Durable storage not initialized: historical Mongo data unavailable and D1 has no verified state. Upload blocked for data safety. (' + (reason || 'write') + ')');
   }
-  const now = new Date().toISOString();
-  const value = JSON.stringify(serializeState());
-  await d1.prepare("INSERT INTO app_store(key,value,updated_at) VALUES(?1,?2,?3) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at")
-    .bind('state_v1', value, now).run();
-  _d1HasAnyState = true;
-  return true;
 }
 
-async function persistCritical(reason) {
-  const errors = [];
-  let d1ok = false;
-  try { d1ok = await persistToD1(); } catch (e) { errors.push('D1: ' + e.message); }
-  // Best-effort Mongo sync as secondary durable store when configured.
-  try {
-    const mongo = getMongo();
-    if (mongo && typeof mongo.getDb === 'function') {
-      const mdb = await mongo.getDb();
-      if (mdb) {
-        // no-op here; individual sync calls already attempted. Full sync is handled by init safety net.
-      }
+async function persistCritical(reason, writeFn) {
+  assertDurableReady(reason);
+  const d1 = await ensureD1();
+  if (IS_WORKERS) {
+    if (!d1) throw new Error('D1 binding unavailable (' + (reason || 'write') + ')');
+    try {
+      await writeFn(d1);
+      _d1HasAnyState = true;
+      return true;
+    } catch (e) {
+      throw new Error('D1 write failed (' + (reason || 'write') + '): ' + e.message);
     }
-  } catch (e) {
-    // do not fail D1-persisted writes because Mongo is unavailable
   }
-  if (!d1ok) {
-    const mongo = getMongo();
-    let mongoOk = false;
-    try { mongoOk = !!(mongo && await mongo.getDb()); } catch (e) {}
-    if (!mongoOk) {
-      if (IS_WORKERS) {
-        throw new Error('Durable save failed (' + (reason || 'write') + ')' + (errors.length ? ': ' + errors.join('; ') : ''));
-      }
-      // Local/non-worker dev fallback: keep in-memory behavior when no durable store is configured.
-      console.warn('[DB] No durable store configured for', reason || 'write', '- using in-memory only');
-    }
+  // Local/non-worker dev: persist to D1 if bound, otherwise keep in-memory behavior.
+  if (d1) {
+    try { await writeFn(d1); _d1HasAnyState = true; } catch (e) { console.error('[D1] write failed:', e.message); }
   }
   return true;
 }
 
-// In-memory stores (snake_case shapes, matching route expectations)
-const mem = {
-  users: [],
-  content: [],
-  episodes: [],
-  watchlist: [],
-  continueWatching: [],
-  videoConfigs: new Map(),   // key: tmdb_id
-  payments: [],
-  comments: [],
-  logs: [],
-  settings: new Map(),       // key
-  otp: [],
-  userLikes: [],             // {user_id, content_id, type}
-};
+async function allocateId(name) {
+  if (!IS_WORKERS) return nextId(name);
+  assertDurableReady('id allocation:' + name);
+  const d1 = await ensureD1();
+  if (!d1) throw new Error('D1 binding unavailable (id allocation)');
+  const res = await d1.batch([stmtAllocCounter(d1, name)]);
+  const id = Number(res && res[0] && res[0].results && res[0].results[0] && res[0].results[0].value);
+  if (!id) throw new Error('D1 atomic ID allocation failed (' + name + ')');
+  return id;
+}
 
 // Simple in-memory cache for content queries (30s)
 const _cache = {};
@@ -249,8 +339,11 @@ async function init() {
       if (!hasD1State) {
         await fillFromMongo();
         _durableSourceLoaded = true;
-        // Warm D1 with Mongo state for durable Workers reads (non-destructive).
-        try { await persistToD1(); _d1HasAnyState = true; } catch (e) { console.error('[DB] D1 warmup failed:', e.message); }
+        // One-time historical import into per-record D1 tables (idempotent, read-only on Mongo).
+        try {
+          const d1 = await ensureD1();
+          if (d1) { await importStateToD1(d1, serializeState()); _d1HasAnyState = true; }
+        } catch (e) { console.error('[DB] D1 historical import failed:', e.message); }
       } else {
         _durableSourceLoaded = true;
       }
@@ -396,6 +489,10 @@ const users = {
       plan, plan_chosen: 0, banned: 0, joined_at: now, last_active: now, watch_time: 0, devices: 1,
     };
     mem.users.push(user);
+    (async () => {
+      try { await persistCritical('user.create', async db => { await stmtUpsertUser(db, user).run(); }); }
+      catch (e) { console.error('[D1] user.create failed:', e.message); }
+    })();
     getMongo()?.syncUser(user).catch(() => {});
     return user;
   },
@@ -403,6 +500,10 @@ const users = {
     const u = this.findById(id);
     if (!u) return;
     u.last_active = new Date().toISOString();
+    (async () => {
+      try { await persistCritical('user.updateLastActive', async db => { await stmtUpsertUser(db, u).run(); }); }
+      catch (e) { /* non-critical */ }
+    })();
     getMongo()?.syncUser(u).catch(() => {});
   },
   count() { return mem.users.length; },
@@ -417,12 +518,21 @@ const users = {
       if (k === 'genres') continue;
       u[k] = v;
     }
+    (async () => {
+      try { await persistCritical('user.update', async db => { await stmtUpsertUser(db, u).run(); }); }
+      catch (e) { console.error('[D1] user.update failed:', e.message); }
+    })();
     getMongo()?.syncUser(u).catch(() => {});
   },
   delete(id) {
     const idx = mem.users.findIndex(u => u.id === Number(id));
     if (idx === -1) return;
     mem.users.splice(idx, 1);
+    (async () => {
+      try {
+        await persistCritical('user.delete', async db => { await db.prepare('DELETE FROM app_users WHERE id=?1').bind(Number(id)).run(); });
+      } catch (e) { console.error('[D1] user.delete failed:', e.message); }
+    })();
     mem.watchlist = mem.watchlist.filter(w => w.user_id !== Number(id));
     mem.continueWatching = mem.continueWatching.filter(cw => cw.user_id !== Number(id));
     mem.comments = mem.comments.filter(c => c.user_id !== Number(id));
@@ -451,8 +561,9 @@ const content = {
       return existing.id;
     }
     const now = new Date().toISOString();
+    const id = await allocateId('content');
     const item = {
-      id: nextId('content'), tmdb_id: data.tmdb_id, title: data.title || '', type: data.type || 'movie',
+      id, tmdb_id: data.tmdb_id, title: data.title || '', type: data.type || 'movie',
       genre: data.genre || '', genres: data.genres || [], year: data.year || 0, rating: data.rating || 0,
       vote_count: data.vote_count || 0, duration: data.duration || '', description: data.description || '',
       poster: data.poster || '', backdrop: data.backdrop || '', video_url: data.video_url || '',
@@ -461,13 +572,18 @@ const content = {
       release_date: data.release_date || '', seasons: data.seasons || 0, episodes_count: data.episodes_count || 0,
       premium: data.premium ? 1 : 0, badge: data.badge || '', created_at: now, updated_at: now,
     };
+    await persistCritical('content.upsert', async db => {
+      await db.batch([stmtBumpCounter(db, 'content', id), stmtUpsertContent(db, item)]);
+    });
     mem.content.push(item);
     cacheClear('content');
-    const mongo = getMongo();
-    const mdb = mongo ? await mongo.getDb().catch(() => null) : null;
-    if (mdb) await mdb.collection('content').updateOne(
-      { sqliteId: item.id }, { $set: { ...contentToDoc(item) }, $setOnInsert: { createdAt: new Date() } }, { upsert: true }
-    ).catch(() => {});
+    if (!IS_WORKERS) {
+      const mongo = getMongo();
+      const mdb = mongo ? await mongo.getDb().catch(() => null) : null;
+      if (mdb) await mdb.collection('content').updateOne(
+        { sqliteId: item.id }, { $set: { ...contentToDoc(item) }, $setOnInsert: { createdAt: new Date() } }, { upsert: true }
+      ).catch(() => {});
+    }
     return item.id;
   },
   search(query, limit = 20) {
@@ -508,7 +624,12 @@ const content = {
     mem.userLikes = mem.userLikes.filter(l => l.content_id !== Number(id));
     cacheClear('content');
     try {
-      await persistCritical('content.delete');
+      await persistCritical('content.delete', async db => {
+        await db.batch([
+          db.prepare("DELETE FROM app_content WHERE id=?1").bind(Number(id)),
+          db.prepare("DELETE FROM app_episodes WHERE content_id=?1").bind(Number(id)),
+        ]);
+      });
     } catch (e) {
       mem.content.splice(idx, 0, removed);
       mem.episodes.push(...removedEpisodes);
@@ -539,8 +660,9 @@ const content = {
   },
   async create(data) {
     const now = new Date().toISOString();
+    const id = await allocateId('content');
     const item = {
-      id: nextId('content'), tmdb_id: data.tmdb_id || null, title: data.title || '', type: data.type || 'movie',
+      id, tmdb_id: data.tmdb_id || null, title: data.title || '', type: data.type || 'movie',
       genre: data.genre || '', genres: data.genres || [], year: data.year || 0, rating: data.rating || 0,
       vote_count: data.vote_count || 0, duration: data.duration || '', description: data.description || '',
       poster: data.poster || '', backdrop: data.backdrop || '', video_url: data.video_url || '',
@@ -549,16 +671,11 @@ const content = {
       release_date: data.release_date || '', seasons: data.seasons || 0, episodes_count: data.episodes_count || 0,
       premium: data.premium ? 1 : 0, badge: data.badge || '', created_at: now, updated_at: now,
     };
+    await persistCritical('content.create', async db => {
+      await db.batch([stmtBumpCounter(db, 'content', id), stmtUpsertContent(db, item)]);
+    });
     mem.content.push(item);
     cacheClear('content');
-    try {
-      await persistCritical('content.create');
-    } catch (e) {
-      // Roll back in-memory insert so admin does not see fake-saved content.
-      mem.content = mem.content.filter(c => c.id !== item.id);
-      cacheClear('content');
-      throw e;
-    }
     const mongo = getMongo();
     if (mongo) await mongo.syncContent(item).catch(() => {});
     return item.id;
@@ -575,7 +692,9 @@ const content = {
     src.updated_at = new Date().toISOString();
     cacheClear('content');
     try {
-      await persistCritical('content.update');
+      await persistCritical('content.update', async db => {
+        await stmtUpsertContent(db, src).run();
+      });
     } catch (e) {
       Object.assign(src, before);
       cacheClear('content');
@@ -611,24 +730,29 @@ const episodes = {
     let ep = this.find(contentId, data.season, data.number);
     let before = null;
     let created = false;
+    let allocatedId = null;
     if (ep) {
       before = { ...ep };
       ['title', 'duration', 'description', 'poster', 'air_date', 'rating', 'video_url'].forEach(k => { if (data[k] !== undefined) ep[k] = data[k]; });
     } else {
+      allocatedId = await allocateId('episodes');
       ep = {
-        id: nextId('episodes'), content_id: Number(contentId), number: data.number, season: data.season || 1,
+        id: allocatedId, content_id: Number(contentId), number: data.number, season: data.season || 1,
         title: data.title || '', duration: data.duration || '', description: data.description || '',
         poster: data.poster || '', air_date: data.air_date || '', rating: data.rating || '', video_url: data.video_url || '',
         created_at: new Date().toISOString(),
       };
-      mem.episodes.push(ep);
       created = true;
     }
     try {
-      await persistCritical('episode.upsert');
+      await persistCritical('episode.upsert', async db => {
+        const stmts = [stmtUpsertEpisode(db, ep)];
+        if (created) stmts.unshift(stmtBumpCounter(db, 'episodes', ep.id));
+        await db.batch(stmts);
+      });
+      if (created) mem.episodes.push(ep);
     } catch (e) {
-      if (created) mem.episodes = mem.episodes.filter(x => x.id !== ep.id);
-      else if (before) Object.assign(ep, before);
+      if (created && allocatedId !== null && _nextId.episodes > allocatedId) _nextId.episodes = allocatedId;
       throw e;
     }
     const mongo = getMongo();
@@ -644,7 +768,9 @@ const episodes = {
     const removed = mem.episodes[idx];
     mem.episodes.splice(idx, 1);
     try {
-      await persistCritical('episode.delete');
+      await persistCritical('episode.delete', async db => {
+        await db.prepare("DELETE FROM app_episodes WHERE id=?1").bind(Number(id)).run();
+      });
     } catch (e) {
       mem.episodes.splice(idx, 0, removed);
       throw e;

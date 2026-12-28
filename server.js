@@ -93,9 +93,42 @@ const MongoStore = require('connect-mongo');
 const _Store = MongoStore.MongoStore || MongoStore;
 const MongoURL = envBridge.MONGODB_URI || envBridge.MONGO_URL || envBridge.DATABASE_URL || envBridge.MONGODB_URL ||
   process.env.MONGODB_URI || process.env.MONGO_URL || process.env.DATABASE_URL || process.env.MONGODB_URL || '';
-const sessionStore = MongoURL
-  ? _Store.create({ mongoUrl: MongoURL, collectionName: 'sessions', ttl: 86400 })
-  : new session.MemoryStore();
+const { D1SessionStore } = require('./services/d1-session-store');
+
+// Lazy D1 session store proxy: D1 binding is populated by worker.js on every request
+// via envBridge, so we resolve it lazily on each store method call.
+// Extends session.Store so express-session recognizes it as a valid store (EventEmitter).
+class LazyD1SessionStore extends session.Store {
+  constructor(ttl) {
+    super();
+    this.ttl = ttl;
+    this._store = null;
+  }
+  _resolve() {
+    if (this._store) return this._store;
+    const d1 = envBridge.DB;
+    if (d1 && typeof d1.prepare === 'function') {
+      this._store = new D1SessionStore({ ttl: this.ttl });
+    }
+    return this._store;
+  }
+  get(sid, cb) { const s = this._resolve(); if (s) return s.get(sid, cb); cb(new Error('D1 session store unavailable')); }
+  set(sid, session, cb) { const s = this._resolve(); if (s) return s.set(sid, session, cb); cb(new Error('D1 session store unavailable')); }
+  destroy(sid, cb) { const s = this._resolve(); if (s) return s.destroy(sid, cb); cb(null); }
+  touch(sid, session, cb) { const s = this._resolve(); if (s) return s.touch(sid, session, cb); cb(null); }
+  length(cb) { const s = this._resolve(); if (s) return s.length(cb); cb(null, 0); }
+  clear(cb) { const s = this._resolve(); if (s) return s.clear(cb); cb(null); }
+}
+
+let sessionStore;
+if (IS_WORKERS) {
+  // On Workers, prefer D1-backed persistent sessions. Fall back to MemoryStore only if D1 unavailable.
+  sessionStore = new LazyD1SessionStore(24 * 60 * 60 * 1000);
+} else if (MongoURL) {
+  sessionStore = _Store.create({ mongoUrl: MongoURL, collectionName: 'sessions', ttl: 86400 });
+} else {
+  sessionStore = new session.MemoryStore();
+}
 app.use(session({
   secret: SESSION_SECRET,
   store: sessionStore,
@@ -223,6 +256,11 @@ app.use('/profile', profileRoutes);
 app.use('/watchlist', watchlistRoutes);
 app.use('/download', downloadRoutes);
 app.use('/stream', videoProxyRoutes);
+const bulkImportRoutes = require('./routes/bulk-import');
+app.use('/api/admin/bulk-imports', bulkImportRoutes.router);
+app.use('/api/admin/import-jobs', bulkImportRoutes.jobRouter);
+const bulkHfRoutes = require('./routes/bulk-hf');
+app.use('/api/admin/bulk-hf', bulkHfRoutes.router);
 app.use('/api', apiRoutes);
 app.use('/api/search', searchRoutes);
 app.use('/api/payment', paymentRoutes);

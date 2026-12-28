@@ -290,50 +290,50 @@ router.get('/users', (req, res) => {
   res.render('admin/users', { users: filtered, search, roleFilter, planFilter, stats, totalCount: allUsers.length });
 });
 
-router.get('/users/toggle/:id', (req, res) => {
+router.get('/users/toggle/:id', asyncHandler(async (req, res) => {
   const user = db.users.findById(parseInt(req.params.id));
   if (user && user.role !== 'admin') {
     const newPlan = user.plan === 'premium' ? 'free' : 'premium';
-    db.users.update(user.id, { plan: newPlan, plan_chosen: 1 });
+    await db.users.update(user.id, { plan: newPlan, plan_chosen: 1 });
     db.logs.add('user', `${user.name} plan changed to ${newPlan}`, req.session.user.name);
   }
   req.session.success = 'User plan updated!';
   res.redirect('/admin/users');
-});
+}));
 
-router.post('/users/set-plan/:id', (req, res) => {
+router.post('/users/set-plan/:id', asyncHandler(async (req, res) => {
   const user = db.users.findById(parseInt(req.params.id));
   if (user && user.role !== 'admin') {
     const { plan } = req.body;
     if (plan === 'free' || plan === 'premium') {
-      db.users.update(user.id, { plan, plan_chosen: 1 });
+      await db.users.update(user.id, { plan, plan_chosen: 1 });
       db.logs.add('user', `${user.name} plan set to ${plan} by admin`, req.session.user.name);
       req.session.success = `${user.name}'s plan changed to ${plan}!`;
     }
   }
   res.redirect('/admin/users');
-});
+}));
 
-router.get('/users/delete/:id', (req, res) => {
+router.get('/users/delete/:id', asyncHandler(async (req, res) => {
   const user = db.users.findById(parseInt(req.params.id));
   if (user && user.role !== 'admin') {
-    db.users.delete(user.id);
+    await db.users.delete(user.id);
     db.logs.add('user', `User "${user.name}" deleted`, req.session.user.name);
   }
   req.session.success = 'User deleted!';
   res.redirect('/admin/users');
-});
+}));
 
-router.get('/users/ban/:id', (req, res) => {
+router.get('/users/ban/:id', asyncHandler(async (req, res) => {
   const user = db.users.findById(parseInt(req.params.id));
   if (user && user.role !== 'admin') {
     const banned = user.banned ? 0 : 1;
-    db.users.update(user.id, { banned });
+    await db.users.update(user.id, { banned });
     db.logs.add('user', `User "${user.name}" ${banned ? 'banned' : 'unbanned'}`, req.session.user.name);
     req.session.success = `User ${banned ? 'banned' : 'unbanned'}!`;
   }
   res.redirect('/admin/users');
-});
+}));
 
 router.get('/settings', (req, res) => {
   res.render('admin/settings', { admin: req.session.user });
@@ -644,6 +644,25 @@ router.get('/logs', (req, res) => {
 router.get('/upload', (req, res) => {
   const allContent = db.content.getAll();
   res.render('admin/upload', { uploadedMovies: allContent });
+});
+
+router.get('/bulk-import', (req, res) => {
+  const crypto = require('crypto');
+  if (!req.session.bulkCsrfToken) req.session.bulkCsrfToken = crypto.randomBytes(24).toString('hex');
+  res.render('admin/bulk-import', {
+    active: 'bulk-import',
+    bulkCsrfToken: req.session.bulkCsrfToken,
+    maxBatchSize: require('../services/bulk-import/config').getConfig().MAX_BATCH_SIZE
+  });
+});
+
+router.get('/bulk-hf-upload', (req, res) => {
+  const crypto = require('crypto');
+  if (!req.session.bulkHfCsrfToken) req.session.bulkHfCsrfToken = crypto.randomBytes(24).toString('hex');
+  res.render('admin/bulk-hf-upload', {
+    active: 'bulk-hf-upload',
+    bulkHfCsrfToken: req.session.bulkHfCsrfToken,
+  });
 });
 
 router.post('/upload', asyncHandler(async (req, res) => {

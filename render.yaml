@@ -18,3 +18,42 @@ services:
         value: "mohit8287819409.0"
       - key: SELF_URL
         value: "https://streamx-tnhr.onrender.com"
+      - key: MAX_BATCH_SIZE
+        value: "500"
+      - key: BULK_WORKER_SECRET
+        sync: false
+
+  - type: worker
+    name: streamx-bulk-worker
+    runtime: node
+    buildCommand: "npm install --no-audit"
+    startCommand: "node bulk-worker.js"
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: MONGODB_URI
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: HF_TOKEN
+        sync: false
+      - key: HF_REPO_ID
+        sync: false
+      - key: HF_REPO_TYPE
+        sync: false
+      - key: HF_REVISION
+        sync: false
+      - key: HF_BUCKET_ID
+        sync: false
+      - key: BULK_WORKER_SECRET
+        sync: false
+      - key: BULK_PUBLISH_URL
+        sync: false
+      - key: MAX_BATCH_SIZE
+        value: "500"
+      - key: IMPORT_CONCURRENCY
+        value: "3"
+      - key: UPLOAD_CONCURRENCY
+        value: "3"
+      - key: WORKER_ID
+        value: "streamx-bulk-worker-render"

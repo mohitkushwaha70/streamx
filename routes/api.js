@@ -62,6 +62,21 @@ router.post('/continue-watching', async (req, res) => {
   }
 });
 
+router.delete('/continue-watching/:contentId', async (req, res) => {
+  if (!req.session || !req.session.user) {
+    return res.status(401).json({ error: 'Login required' });
+  }
+  const contentId = parseInt(req.params.contentId);
+  if (!contentId) return res.status(400).json({ error: 'Invalid content ID' });
+
+  try {
+    await db.continueWatching.remove(req.session.user.id, contentId);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
 // ===== COMMENTS =====
 router.get('/comments/:contentId', (req, res) => {
   const contentId = parseInt(req.params.contentId);

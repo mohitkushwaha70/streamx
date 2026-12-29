@@ -367,11 +367,7 @@ svg:not([width]){width:22px;height:22px;flex-shrink:0}
         </button>
         <button type="button" class="sx-act glass" id="likeBtn" data-active="<%= _ul ? '1' : '0' %>" aria-pressed="<%= _ul ? 'true' : 'false' %>" aria-label="Like">
           <svg viewBox="0 0 24 24" fill="<%= _ul ? 'currentColor' : 'none' %>" stroke="currentColor" stroke-width="2" width="17" height="17"><path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3H14zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg>
-          <span>Like</span> <span class="sx-like-count" id="likeCount"><%= _lc %></span>
-        </button>
-        <button type="button" class="sx-act glass" id="unlikeBtn" data-active="<%= _ud ? '1' : '0' %>" aria-pressed="<%= _ud ? 'true' : 'false' %>" aria-label="Dislike">
-          <svg viewBox="0 0 24 24" fill="<%= _ud ? 'currentColor' : 'none' %>" stroke="currentColor" stroke-width="2" width="17" height="17"><path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3H14zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg>
-          <span class="dislike-text"><%= _ud ? 'Unlike' : 'Dislike' %></span> <span class="sx-like-count" id="dislikeCount"><%= _dc %></span>
+          <span class="like-text"><%= _ul ? 'Unlike' : 'Like' %></span> <span class="sx-like-count" id="likeCount"><%= _lc %></span>
         </button>
       </div>
     </div>
@@ -1252,8 +1248,7 @@ svg:not([width]){width:22px;height:22px;flex-shrink:0}
   var _isLoggedIn = <%- user ? 'true' : 'false' %>;
   var myListBtn = document.getElementById('myListBtn');
   var likeBtn = document.getElementById('likeBtn');
-  var unlikeBtn = document.getElementById('unlikeBtn');
-  if(!myListBtn || !likeBtn || !unlikeBtn) return;
+  if(!myListBtn || !likeBtn) return;
 
   function openAuthModal(){
     var modal = document.getElementById('authModal');
@@ -1292,47 +1287,38 @@ svg:not([width]){width:22px;height:22px;flex-shrink:0}
 
   /* Like / Dislike (mutually exclusive, optimistic, async) */
   var _liked = likeBtn.getAttribute('data-active') === '1';
-  var _unliked = unlikeBtn.getAttribute('data-active') === '1';
   var _likeCount = parseInt(document.getElementById('likeCount').textContent, 10) || 0;
-  var _dislikeCount = parseInt(document.getElementById('dislikeCount').textContent, 10) || 0;
   function renderLikes(){
-    // Active Like: premium red background
     setActiveStyle(likeBtn, _liked, 'background:rgba(239,68,68,.18)!important;border-color:rgba(239,68,68,.6)!important;color:#ef4444!important;');
-    // Active Unlike: premium dark-red background (distinguishable from Like)
-    setActiveStyle(unlikeBtn, _unliked, 'background:rgba(153,27,27,.2)!important;border-color:rgba(153,27,27,.7)!important;color:#fca5a5!important;');
     document.getElementById('likeCount').textContent = _likeCount;
-    document.getElementById('dislikeCount').textContent = _dislikeCount;
   }
-  function toggleLike(type){
+  function toggleLike(){
     if(!_isLoggedIn){openAuthModal();return;}
-    if(likeBtn.disabled || unlikeBtn.disabled) return;
-    var snap = {liked:_liked, unliked:_unliked, lc:_likeCount, dc:_dislikeCount};
-    if(type === 'like'){
-      if(_liked){_liked=false;_likeCount=Math.max(0,_likeCount-1);}
-      else{_liked=true;_likeCount++;if(_unliked){_unliked=false;_dislikeCount=Math.max(0,_dislikeCount-1);}}
+    if(likeBtn.disabled) return;
+    var snap = {liked:_liked, lc:_likeCount};
+    if(_liked){
+      _liked=false;
+      _likeCount=Math.max(0,_likeCount-1);
     } else {
-      if(_unliked){_unliked=false;_dislikeCount=Math.max(0,_dislikeCount-1);}
-      else{_unliked=true;_dislikeCount++;if(_liked){_liked=false;_likeCount=Math.max(0,_likeCount-1);}}
+      _liked=true;
+      _likeCount++;
     }
     renderLikes();
-    likeBtn.disabled = unlikeBtn.disabled = true;
+    likeBtn.disabled = true;
     fetch('/api/like-toggle', {
       method:'POST',
       headers:{'Content-Type':'application/json','Accept':'application/json'},
-      body:JSON.stringify({contentId:_itemId,type:type})
+      body:JSON.stringify({contentId:_itemId,type:'like'})
     }).then(function(r){ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
       .then(function(d){
         _liked = d.userLike === 'like';
-        _unliked = d.userLike === 'dislike';
         _likeCount = d.likes;
-        _dislikeCount = d.dislikes;
         renderLikes();
       })
-      .catch(function(){ _liked=snap.liked;_unliked=snap.unliked;_likeCount=snap.lc;_dislikeCount=snap.dc;renderLikes(); })
-      .finally(function(){ likeBtn.disabled = unlikeBtn.disabled = false; });
+      .catch(function(){ _liked=snap.liked;_likeCount=snap.lc;renderLikes(); })
+      .finally(function(){ likeBtn.disabled = false; });
   }
-  likeBtn.addEventListener('click', function(){toggleLike('like');});
-  unlikeBtn.addEventListener('click', function(){toggleLike('dislike');});
+  likeBtn.addEventListener('click', function(){toggleLike();});
   renderMyList();
   renderLikes();
 })();

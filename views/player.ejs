@@ -367,8 +367,12 @@ svg:not([width]){width:22px;height:22px;flex-shrink:0}
           <span id="myListText">My List</span>
         </button>
         <button type="button" class="sx-act glass" id="likeBtn" data-active="<%= _ul ? '1' : '0' %>" aria-pressed="<%= _ul ? 'true' : 'false' %>" aria-label="Like">
-          <svg viewBox="0 0 24 24" fill="<%= _ul ? 'currentColor' : 'none' %>" stroke="currentColor" stroke-width="2" width="17" height="17"><path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3H14zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg>
-          <span class="like-text"><%= _ul ? 'Unlike' : 'Like' %></span> <span class="sx-like-count" id="likeCount"><%= _lc %></span>
+          <svg id="likeIcon" viewBox="0 0 24 24" fill="<%= _ul ? 'currentColor' : 'none' %>" stroke="currentColor" stroke-width="2" width="17" height="17"><path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3H14zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg>
+          <span class="like-text">Like</span> <span class="sx-like-count" id="likeCount"><%= _lc %></span>
+        </button>
+        <button type="button" class="sx-act glass" id="unlikeBtn" data-active="<%= _ud ? '1' : '0' %>" aria-pressed="<%= _ud ? 'true' : 'false' %>" aria-label="Unlike">
+          <svg id="unlikeIcon" viewBox="0 0 24 24" fill="<%= _ud ? 'currentColor' : 'none' %>" stroke="currentColor" stroke-width="2" width="17" height="17"><path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3H14zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg>
+          <span class="unlike-text">Unlike</span> <span class="sx-dislike-count" id="dislikeCount"><%= _dc %></span>
         </button>
       </div>
     </div>
@@ -564,6 +568,18 @@ svg:not([width]){width:22px;height:22px;flex-shrink:0}
     video.style.display = 'block';
     ytPlayer.style.display = 'none';
     setLoading(false);
+    // Add subtitle tracks from movie metadata
+    if(subtitleTracksData && subtitleTracksData.length > 0){
+      subtitleTracksData.forEach(function(track){
+        var tr = document.createElement('track');
+        tr.kind = 'subtitles';
+        tr.label = track.label || track.language || 'Subtitle';
+        tr.srclang = track.language || 'und';
+        tr.src = track.url;
+        track.mode = 'hidden';
+        video.appendChild(tr);
+      });
+    }
     video.play().then(function(){
       showControls();
     }).catch(function(e){
@@ -843,6 +859,12 @@ svg:not([width]){width:22px;height:22px;flex-shrink:0}
     var on=!!document.fullscreenElement;
     fsBtn.innerHTML=on?ICONS.fsExit:ICONS.fsEnter;
     fsBtn.setAttribute('aria-label',on?'Exit Fullscreen':'Fullscreen');
+    // Apply correct aspect ratio based on video dimensions on both enter and exit
+    if(!_isYouTube && video.videoWidth && video.videoHeight){
+      var ar = video.videoWidth / video.videoHeight;
+      pBox.style.setProperty('--video-ar', ar);
+      pBox.classList.add('sx-ar-adaptive');
+    }
   });
 
   var btnPip=document.getElementById('btnPip');
@@ -1285,42 +1307,71 @@ svg:not([width]){width:22px;height:22px;flex-shrink:0}
       .finally(function(){ myListBtn.disabled = false; });
   });
 
-  /* Like toggle (single button: Like / Unlike) */
+  /* Like / Unlike (two separate buttons, optimistic, async) */
   var _liked = likeBtn.getAttribute('data-active') === '1';
+  var _unliked = unlikeBtn.getAttribute('data-active') === '1';
   var _likeCount = parseInt(document.getElementById('likeCount').textContent, 10) || 0;
+  var _dislikeCount = parseInt(document.getElementById('dislikeCount').textContent, 10) || 0;
   function renderLikes(){
-    setActiveStyle(likeBtn, _liked, 'background:rgba(239,68,68,.18)!important;border-color:rgba(239,68,68,.6)!important;color:#ef4444!important;');
+    setActiveStyle(likeBtn, _liked, 'background:rgba(34,197,94,.18)!important;border-color:rgba(34,197,94,.6)!important;color:#22c55e!important;');
+    setActiveStyle(unlikeBtn, _unliked, 'background:rgba(239,68,68,.18)!important;border-color:rgba(239,68,68,.6)!important;color:#ef4444!important;');
     document.getElementById('likeCount').textContent = _likeCount;
+    document.getElementById('dislikeCount').textContent = _dislikeCount;
     var likeText = document.getElementById('likeText');
     if(likeText) likeText.textContent = _liked ? 'Unlike' : 'Like';
+    var unlikeText = document.getElementById('unlikeText');
+    if(unlikeText) unlikeText.textContent = _unliked ? 'Undislike' : 'Dislike';
   }
-  function toggleLike(){
+  function toggleLike(liked){
     if(!_isLoggedIn){openAuthModal();return;}
-    if(likeBtn.disabled) return;
-    var snap = {liked:_liked, lc:_likeCount};
-    if(_liked){
-      _liked = false;
-      _likeCount = Math.max(0,_likeCount-1);
+    if(likeBtn.disabled || unlikeBtn.disabled) return;
+    var snap = {liked:_liked, unliked:_unliked, lc:_likeCount, dc:_dislikeCount};
+    if(targetLiked){
+      // Clicking Like
+      if(_liked){
+        // Currently liked, toggle off
+        _liked = false;
+        _likeCount = Math.max(0,_likeCount-1);
+      } else {
+        // Not currently liked, switch to Like
+        _liked = true;
+        _unliked = false;
+        _likeCount = Math.max(0,_likeCount+1);
+        _dislikeCount = Math.max(0,_dislikeCount-1);
+      }
     } else {
-      _liked = true;
-      _likeCount++;
+      // Clicking Unlike
+      if(_unliked){
+        // Currently unliked, toggle off
+        _unliked = false;
+        _dislikeCount = Math.max(0,_dislikeCount-1);
+      } else {
+        // Not currently unliked, switch to Unlike
+        _unliked = true;
+        _liked = false;
+        _dislikeCount = Math.max(0,_dislikeCount+1);
+        _likeCount = Math.max(0,_likeCount-1);
+      }
     }
     renderLikes();
-    likeBtn.disabled = true;
+    likeBtn.disabled = unlikeBtn.disabled = true;
     fetch('/api/like-toggle', {
       method:'POST',
       headers:{'Content-Type':'application/json','Accept':'application/json'},
-      body:JSON.stringify({contentId:_itemId,type:'like'})
+      body:JSON.stringify({contentId:_itemId,type:_liked ? 'like' : 'dislike'})
     }).then(function(r){ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
       .then(function(d){
         _liked = d.userLike === 'like';
+        _unliked = d.userLike === 'dislike';
         _likeCount = d.likes;
+        _dislikeCount = d.dislikes;
         renderLikes();
       })
-      .catch(function(){ _liked=snap.liked;_likeCount=snap.lc;renderLikes(); })
-      .finally(function(){ likeBtn.disabled = false; });
+      .catch(function(){ _liked=snap.liked;_unliked=snap.unliked;_likeCount=snap.lc;_dislikeCount=snap.dc;renderLikes(); })
+      .finally(function(){ likeBtn.disabled = unlikeBtn.disabled = false; });
   }
-  likeBtn.addEventListener('click', function(){toggleLike();});
+  likeBtn.addEventListener('click', function(){toggleLike(true);});
+  unlikeBtn.addEventListener('click', function(){toggleLike(false);});
   renderMyList();
   renderLikes();
 })();

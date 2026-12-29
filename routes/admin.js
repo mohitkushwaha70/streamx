@@ -652,11 +652,11 @@ router.post('/upload', asyncHandler(async (req, res) => {
     req.session.error = 'Title and Video URL are required!';
     return res.redirect('/admin/upload');
   }
-  let detectedType = videoType || 'mp4';
-  if (!videoType || videoType === 'auto') {
-    if (videoUrl && (videoUrl.includes('youtube.com') || videoUrl.includes('youtu.be'))) detectedType = 'youtube';
-    else detectedType = 'mp4';
+  if (!/^https?:\/\/[^\s]+$/i.test(videoUrl.trim())) {
+    req.session.error = 'Invalid video URL. Please paste a valid https:// link.';
+    return res.redirect('/admin/upload');
   }
+  const detectedType = detectVideoType(videoUrl.trim(), videoType, 'mp4');
   await db.content.create({
     tmdb_id: null, title, type: contentType || 'movie', genre: genre || '',
     genres: genre ? [genre] : [],

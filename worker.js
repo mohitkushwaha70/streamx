@@ -12,10 +12,14 @@ export default {
     try {
       // Bind Cloudflare Worker environment variables (incl. secrets) to the bridge
       if (env) {
+        // Expose D1 binding globally so database.js (CJS require) can access it
+        // regardless of ESM/CJS module boundary on Cloudflare Workers.
+        if (typeof globalThis.__prmoviesEnv !== 'object') globalThis.__prmoviesEnv = {};
         for (const key of Object.keys(env)) {
           try {
             const val = env[key];
             envBridge[key] = val;
+            globalThis.__prmoviesEnv[key] = val;
             if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
               process.env[key] = String(val);
             }

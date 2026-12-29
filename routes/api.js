@@ -23,15 +23,19 @@ router.get('/content/all', (req, res) => {
   res.json({ items });
 });
 
-router.get('/continue-watching', (req, res) => {
+router.get('/continue-watching', async (req, res) => {
   if (!req.session || !req.session.user) {
     return res.json({ items: [] });
   }
-  const items = db.continueWatching.get(req.session.user.id);
-  res.json({ items });
+  try {
+    const items = await db.continueWatching.get(req.session.user.id);
+    res.json({ items });
+  } catch (e) {
+    res.status(500).json({ error: 'Failed to load continue watching: ' + e.message });
+  }
 });
 
-router.post('/continue-watching', (req, res) => {
+router.post('/continue-watching', async (req, res) => {
   if (!req.session || !req.session.user) {
     return res.json({ ok: false });
   }
@@ -41,17 +45,21 @@ router.post('/continue-watching', (req, res) => {
   const item = db.content.findById(contentId);
   if (!item) return res.json({ ok: false });
 
-  db.continueWatching.upsert(
-    req.session.user.id,
-    item.tmdb_id || item.id,
-    type || item.type,
-    item.title,
-    item.poster,
-    item.genre,
-    item.duration || '',
-    progress || 0
-  );
-  res.json({ ok: true });
+  try {
+    await db.continueWatching.upsert(
+      req.session.user.id,
+      item.tmdb_id || item.id,
+      type || item.type,
+      item.title,
+      item.poster,
+      item.genre,
+      item.duration || '',
+      progress || 0
+    );
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
 });
 
 // ===== COMMENTS =====
@@ -93,18 +101,22 @@ router.delete('/comments/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-router.get('/likes/:contentId', (req, res) => {
+router.get('/likes/:contentId', async (req, res) => {
   const contentId = parseInt(req.params.contentId);
   if (!contentId) return res.status(400).json({ error: 'Invalid' });
-  const counts = db.userLikes.getCounts(contentId);
-  let userLike = null;
-  if (req.session && req.session.user) {
-    userLike = db.userLikes.get(req.session.user.id, contentId);
+  try {
+    const counts = await db.userLikes.getCounts(contentId);
+    let userLike = null;
+    if (req.session && req.session.user) {
+      userLike = await db.userLikes.get(req.session.user.id, contentId);
+    }
+    res.json({ ...counts, userLike });
+  } catch (e) {
+    res.status(500).json({ error: 'Failed to load likes: ' + e.message });
   }
-  res.json({ ...counts, userLike });
 });
 
-router.post('/like-toggle', (req, res) => {
+router.post('/like-toggle', async (req, res) => {
   if (!req.session || !req.session.user) {
     return res.status(401).json({ error: 'Login required' });
   }
@@ -112,9 +124,13 @@ router.post('/like-toggle', (req, res) => {
   if (!contentId || !['like', 'dislike'].includes(type)) {
     return res.status(400).json({ error: 'Invalid' });
   }
-  const counts = db.userLikes.toggle(req.session.user.id, contentId, type);
-  const userLike = db.userLikes.get(req.session.user.id, contentId);
-  res.json({ ...counts, userLike });
+  try {
+    const counts = await db.userLikes.toggle(req.session.user.id, contentId, type);
+    const userLike = await db.userLikes.get(req.session.user.id, contentId);
+    res.json({ ...counts, userLike });
+  } catch (e) {
+    res.status(500).json({ error: 'Failed to toggle like: ' + e.message });
+  }
 });
 
 module.exports = router;

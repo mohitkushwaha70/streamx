@@ -18,7 +18,8 @@
         <% if (item.cast) { %><span><%= item.cast %></span><% } %>
         <% if (item.director) { %><span>Dir: <%= item.director %></span><% } %>
       </div>
-      <p class="hero-desc"><%= item.description %></p>
+      <p class="hero-desc" id="heroDesc"><%= item.description %></p>
+      <button type="button" class="sx-desc-btn" id="heroDescBtn" onclick="toggleDesc(this)" style="margin-top:8px">Show More</button>
       <div class="hero-actions">
         <a href="/watch/<%= type %>/<%= item.id %>" class="btn btn-primary btn-lg">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
@@ -258,5 +259,47 @@
   </section>
   <% } %>
 </main>
+
+<style>
+  .hero-desc {
+    max-height: 4.4em;
+    overflow: hidden;
+    transition: max-height 0.35s cubic-bezier(0.4, 0, 0.2, 1);
+  }
+  .hero-desc.open {
+    max-height: 1000px;
+  }
+  .content-card {
+    transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1), box-shadow 0.3s;
+  }
+  .content-card:hover {
+    transform: translateY(-6px);
+    box-shadow: 0 20px 40px rgba(0,0,0,0.4);
+  }
+  .content-card:hover .card-image img {
+    transform: scale(1.05);
+  }
+  .content-card .card-image {
+    overflow: hidden;
+  }
+  .content-card .card-image img {
+    transition: transform 0.4s cubic-bezier(0.4, 0, 0.2, 1);
+  }
+  @media (max-width: 768px) {
+    .hero-title { font-size: 1.5rem; }
+    .hero-actions { flex-direction: column; gap: 10px; }
+    .hero-actions .btn { width: 100%; justify-content: center; }
+    .sx-acts { flex-direction: column; align-items: stretch; gap: 8px; }
+    .sx-act { width: 100%; justify-content: center; }
+  }
+</style>
+
+<script>
+  function toggleDesc(btn) {
+    var d = document.getElementById('heroDesc');
+    var isOpen = d.classList.toggle('open');
+    btn.textContent = isOpen ? 'Show Less' : 'Show More';
+  }
+</script>
 
 <%- include('partials/footer') %>

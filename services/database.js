@@ -37,12 +37,25 @@ const D1_SCHEMA = [
   "CREATE TABLE IF NOT EXISTS app_users (id INTEGER PRIMARY KEY, data TEXT NOT NULL)",
   "CREATE TABLE IF NOT EXISTS app_counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS app_kv (key TEXT PRIMARY KEY, data TEXT NOT NULL)",
-  "CREATE TABLE IF NOT EXISTS app_store (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)"
+  "CREATE TABLE IF NOT EXISTS app_store (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS app_watchlist (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, content_id INTEGER NOT NULL, type TEXT NOT NULL DEFAULT 'watchlist', created_at TEXT NOT NULL, UNIQUE(user_id, content_id, type))",
+  "CREATE TABLE IF NOT EXISTS app_user_likes (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, content_id INTEGER NOT NULL, type TEXT NOT NULL DEFAULT 'like', created_at TEXT NOT NULL, UNIQUE(user_id, content_id))",
+  "CREATE TABLE IF NOT EXISTS app_continue_watching (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, tmdb_id INTEGER NOT NULL, type TEXT NOT NULL DEFAULT 'movie', title TEXT DEFAULT '', poster TEXT DEFAULT '', genre TEXT DEFAULT '', duration TEXT DEFAULT '', progress INTEGER DEFAULT 0, current_time INTEGER DEFAULT 0, last_watched TEXT NOT NULL, UNIQUE(user_id, tmdb_id, type))",
+  "CREATE TABLE IF NOT EXISTS app_sessions (sid TEXT PRIMARY KEY, data TEXT NOT NULL, expires_at TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS app_init_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)"
 ];
 let _d1Ready = false;
 let _d1InitPromise = null;
 let _durableSourceLoaded = false; // true when D1 has verified rows OR Mongo loaded successfully
 let _d1HasAnyState = false;
+
+// Initialization state machine
+const INIT_STATE_UNINITIALIZED = 'UNINITIALIZED';
+const INIT_STATE_SCHEMA_READY = 'SCHEMA_READY';
+const INIT_STATE_IMPORT_IN_PROGRESS = 'IMPORT_IN_PROGRESS';
+const INIT_STATE_IMPORT_VERIFIED = 'IMPORT_VERIFIED';
+const INIT_STATE_APPLICATION_READY = 'APPLICATION_READY';
+let _initState = INIT_STATE_UNINITIALIZED;
 
 // In-memory stores (snake_case shapes, matching route expectations)
 const mem = {
@@ -62,9 +75,11 @@ const mem = {
 
 function getD1() {
   try {
-    const envBridge = require('./env-bridge.cjs');
-    const db = envBridge.DB || (typeof globalThis !== 'undefined' && globalThis.__env && globalThis.__env.DB);
+    const db = globalThis.__prmoviesEnv && globalThis.__prmoviesEnv.DB;
     if (db && typeof db.prepare === 'function') return db;
+    const envBridge = require('./env-bridge.cjs');
+    const db2 = envBridge.DB;
+    if (db2 && typeof db2.prepare === 'function') return db2;
   } catch (e) {}
   return null;
 }
@@ -146,13 +161,57 @@ function stmtAllocCounter(d1, name) {
     .bind(name);
 }
 
+// Atomic per-record statements for watchlist, user_likes, continue_watching
+function stmtUpsertWatchlist(d1, item) {
+  return d1.prepare("INSERT INTO app_watchlist(id,user_id,content_id,type,created_at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(user_id,content_id,type) DO UPDATE SET type=excluded.type, created_at=excluded.created_at")
+    .bind(item.id, item.user_id, item.content_id, item.type, item.created_at);
+}
+function stmtDeleteWatchlist(d1, userId, contentId, type) {
+  return d1.prepare("DELETE FROM app_watchlist WHERE user_id=?1 AND content_id=?2 AND type=?3")
+    .bind(Number(userId), Number(contentId), type);
+}
+function stmtUpsertUserLike(d1, item) {
+  return d1.prepare("INSERT INTO app_user_likes(id,user_id,content_id,type,created_at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(user_id,content_id) DO UPDATE SET type=excluded.type, created_at=excluded.created_at")
+    .bind(item.id, item.user_id, item.content_id, item.type, item.created_at);
+}
+function stmtDeleteUserLike(d1, userId, contentId) {
+  return d1.prepare("DELETE FROM app_user_likes WHERE user_id=?1 AND content_id=?2")
+    .bind(Number(userId), Number(contentId));
+}
+function stmtUpsertContinueWatching(d1, item) {
+  return d1.prepare("INSERT INTO app_continue_watching(id,user_id,tmdb_id,type,title,poster,genre,duration,progress,current_time,last_watched) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(user_id,tmdb_id,type) DO UPDATE SET title=excluded.title, poster=excluded.poster, genre=excluded.genre, duration=excluded.duration, progress=excluded.progress, current_time=excluded.current_time, last_watched=excluded.last_watched")
+    .bind(item.id, item.user_id, item.tmdb_id, item.type, item.title, item.poster, item.genre, item.duration, item.progress, item.current_time, item.last_watched);
+}
+function stmtDeleteContinueWatching(d1, userId, tmdbId, type) {
+  return d1.prepare("DELETE FROM app_continue_watching WHERE user_id=?1 AND tmdb_id=?2 AND type=?3")
+    .bind(Number(userId), Number(tmdbId), type);
+}
+
+// Session statements (D1-backed persistent sessions)
+function stmtUpsertSession(d1, sid, data, expiresAt) {
+  return d1.prepare("INSERT INTO app_sessions(sid,data,expires_at) VALUES(?1,?2,?3) ON CONFLICT(sid) DO UPDATE SET data=excluded.data, expires_at=excluded.expires_at")
+    .bind(sid, data, expiresAt);
+}
+function stmtGetSession(d1, sid) {
+  return d1.prepare("SELECT data, expires_at FROM app_sessions WHERE sid=?1").bind(sid);
+}
+function stmtDestroySession(d1, sid) {
+  return d1.prepare("DELETE FROM app_sessions WHERE sid=?1").bind(sid);
+}
+function stmtCleanupExpiredSessions(d1) {
+  return d1.prepare("DELETE FROM app_sessions WHERE expires_at < ?1").bind(new Date().toISOString());
+}
+
 // One-time, idempotent import of full state into per-record D1 tables (used for historical Mongo import / legacy state_v1)
 async function importStateToD1(d1, state) {
   const stmts = [];
   const collections = [
     ['content', 'app_content', c => [c.id, c.type || 'movie', JSON.stringify(c)]],
     ['episodes', 'app_episodes', e => [e.id, e.content_id, JSON.stringify(e)]],
-    ['users', 'app_users', u => [u.id, JSON.stringify(u)]]
+    ['users', 'app_users', u => [u.id, JSON.stringify(u)]],
+    ['watchlist', 'app_watchlist', w => [w.id, w.user_id, w.content_id, w.type || 'watchlist', w.created_at || new Date().toISOString()]],
+    ['userLikes', 'app_user_likes', l => [l.id, l.user_id, l.content_id, l.type || 'like', l.created_at || new Date().toISOString()]],
+    ['continueWatching', 'app_continue_watching', cw => [cw.id, cw.user_id, cw.tmdb_id, cw.type || 'movie', cw.title || '', cw.poster || '', cw.genre || '', cw.duration || '', cw.progress || 0, cw.current_time || 0, cw.last_watched || new Date().toISOString()]]
   ];
   for (const [key, table, toRow] of collections) {
     const arr = Array.isArray(state[key]) ? state[key] : [];
@@ -191,17 +250,23 @@ async function loadFromD1() {
   const d1 = await ensureD1();
   if (!d1) return false;
   try {
-    const [cRows, eRows, uRows, kvRows, counterRows] = await Promise.all([
+    const [cRows, eRows, uRows, wlRows, ulRows, cwRows, kvRows, counterRows] = await Promise.all([
       d1.prepare("SELECT id,type,data FROM app_content").all(),
       d1.prepare("SELECT id,content_id,data FROM app_episodes").all(),
       d1.prepare("SELECT id,data FROM app_users").all(),
+      d1.prepare("SELECT id,user_id,content_id,type,created_at FROM app_watchlist").all(),
+      d1.prepare("SELECT id,user_id,content_id,type,created_at FROM app_user_likes").all(),
+      d1.prepare("SELECT id,user_id,tmdb_id,type,title,poster,genre,duration,progress,current_time,last_watched FROM app_continue_watching").all(),
       d1.prepare("SELECT key,data FROM app_kv").all(),
       d1.prepare("SELECT name,value FROM app_counters").all(),
     ]);
-    _d1HasAnyState = !!(cRows.results?.length || eRows.results?.length || uRows.results?.length || kvRows.results?.length);
+    _d1HasAnyState = !!(cRows.results?.length || eRows.results?.length || uRows.results?.length || wlRows.results?.length || ulRows.results?.length || cwRows.results?.length || kvRows.results?.length);
     mem.content = (cRows.results || []).map(r => JSON.parse(r.data));
     mem.episodes = (eRows.results || []).map(r => JSON.parse(r.data));
     mem.users = (uRows.results || []).map(r => JSON.parse(r.data));
+    mem.watchlist = (wlRows.results || []).map(r => ({ id: r.id, user_id: r.user_id, content_id: r.content_id, type: r.type, created_at: r.created_at }));
+    mem.userLikes = (ulRows.results || []).map(r => ({ id: r.id, user_id: r.user_id, content_id: r.content_id, type: r.type, created_at: r.created_at }));
+    mem.continueWatching = (cwRows.results || []).map(r => ({ id: r.id, user_id: r.user_id, tmdb_id: r.tmdb_id, type: r.type, title: r.title, poster: r.poster, genre: r.genre, duration: r.duration, progress: r.progress, current_time: r.current_time, last_watched: r.last_watched }));
     for (const r of (kvRows.results || [])) {
       const val = JSON.parse(r.data);
       if (r.key === 'videoConfigs') mem.videoConfigs = new Map(Array.isArray(val) ? val : []);
@@ -209,7 +274,7 @@ async function loadFromD1() {
       else if (Array.isArray(val)) mem[r.key] = val;
     }
     for (const r of (counterRows.results || [])) {
-      if (r.name in _nextId) _nextId[r.name] = Math.max(_nextId[r.name], Number(r.value) || 0);
+      if (r.name in _nextId) _nextId[r.name] = Math.max(_nextId[r.name], (Number(r.value) || 0) + 1);
     }
     if (mem.content.length || mem.episodes.length || mem.users.some(u => u && u.role === 'admin' && u.email !== 'admin@prmovies.com')) {
       _durableSourceLoaded = true;
@@ -239,8 +304,11 @@ async function loadFromD1() {
 }
 
 function assertDurableReady(reason) {
-  if (IS_WORKERS && !_durableSourceLoaded && !_d1HasAnyState) {
-    throw new Error('Durable storage not initialized: historical Mongo data unavailable and D1 has no verified state. Upload blocked for data safety. (' + (reason || 'write') + ')');
+  if (IS_WORKERS && _initState !== INIT_STATE_APPLICATION_READY) {
+    throw new Error('Durable storage not initialized (state=' + _initState + '): ' + (reason || 'write'));
+  }
+  if (IS_WORKERS && _initState === INIT_STATE_IMPORT_IN_PROGRESS) {
+    throw new Error('Durable storage initialization in progress: partial init cannot accept writes. (' + (reason || 'write') + ')');
   }
 }
 
@@ -283,6 +351,10 @@ function cacheClear(prefix) { for (const k of Object.keys(_cache)) { if (!prefix
 
 function tryParse(json) { try { return JSON.parse(json); } catch { return json; } }
 
+// Hide soft-deleted content from listings but preserve records in D1.
+function filterDeleted(arr) { return arr.filter(c => !c.deleted); }
+function normalizeContent(c) { return { ...c, genres: Array.isArray(c.genres) ? c.genres : tryParse(c.genres) }; }
+
 // ensure camelCase stored objects get snake_case shapes for routes
 function userFromDoc(d) {
   return {
@@ -314,6 +386,29 @@ function contentFromDoc(d) {
   };
 }
 
+// ---- Initialization state management ----
+async function getInitState(d1) {
+  if (!d1) return INIT_STATE_UNINITIALIZED;
+  try {
+    const res = await d1.prepare("SELECT value FROM app_init_state WHERE key='init_state'").all();
+    if (res.results && res.results[0]) return res.results[0].value;
+  } catch (e) {
+    // Table may not exist yet
+  }
+  return INIT_STATE_UNINITIALIZED;
+}
+
+async function setInitState(d1, state) {
+  if (!d1) throw new Error('D1 binding unavailable for init state');
+  try {
+    await d1.prepare(
+      "INSERT INTO app_init_state(key,value,updated_at) VALUES('init_state',?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
+    ).bind(state, new Date().toISOString()).run();
+  } catch (e) {
+    throw new Error('Failed to write init state: ' + e.message);
+  }
+}
+
 async function init() {
   let d1Loaded = false;
   // 1) Load durable local/edge state from D1 when available (Cloudflare Workers).
@@ -321,6 +416,13 @@ async function init() {
     d1Loaded = await loadFromD1();
   } catch (e) {
     console.error('[DB] D1 load error:', e.message);
+  }
+
+  // Read init state from D1 to determine if we've already initialized
+  const d1 = await ensureD1();
+  if (d1) {
+    _initState = await getInitState(d1);
+    console.log('[DB] Init state from D1: ' + _initState);
   }
 
   // 2) Load from MongoDB when available (primary external DB).
@@ -336,7 +438,12 @@ async function init() {
       // If D1 already has meaningful state, do not overwrite it blindly with Mongo.
       // This prevents duplicate/conflicting imports. If D1 is empty, import Mongo once and warm D1.
       const hasD1State = d1Loaded && (mem.content.length || mem.episodes.length || mem.users.some(u => !(u && u.role === 'admin' && (u.email === 'admin@prmovies.com' || u.id === 1))));
-      if (!hasD1State) {
+      if (!hasD1State && _initState !== INIT_STATE_APPLICATION_READY) {
+        // Mark import in progress before any writes — prevents treating partial import as success.
+        if (_initState === INIT_STATE_UNINITIALIZED || _initState === INIT_STATE_SCHEMA_READY) {
+          await setInitState(d1, INIT_STATE_IMPORT_IN_PROGRESS);
+          _initState = INIT_STATE_IMPORT_IN_PROGRESS;
+        }
         await fillFromMongo();
         _durableSourceLoaded = true;
         // One-time historical import into per-record D1 tables (idempotent, read-only on Mongo).
@@ -344,17 +451,38 @@ async function init() {
           const d1 = await ensureD1();
           if (d1) { await importStateToD1(d1, serializeState()); _d1HasAnyState = true; }
         } catch (e) { console.error('[DB] D1 historical import failed:', e.message); }
+        // Mark import verified only after successful write.
+        await setInitState(d1, INIT_STATE_IMPORT_VERIFIED);
+        _initState = INIT_STATE_IMPORT_VERIFIED;
       } else {
         _durableSourceLoaded = true;
+        _initState = INIT_STATE_IMPORT_VERIFIED;
       }
     } catch(e) { console.error('[DB] fillFromMongo error:', e.message); }
   } else if (IS_WORKERS && !d1Loaded) {
     // Safety: do not initialize/persist an empty production state when D1 has no data
     // and Mongo is unavailable. This avoids locking in an empty DB.
     console.error('[DB] SAFETY: No durable state loaded (D1 empty/unavailable and Mongo unavailable). Refusing to persist empty state.');
+    _initState = INIT_STATE_UNINITIALIZED;
+    _ready = true;
+    return mem;
   }
 
-  seedAdmin();
+  // Mark schema ready if not already done.
+  if (_initState === INIT_STATE_UNINITIALIZED) {
+    await setInitState(d1, INIT_STATE_SCHEMA_READY);
+    _initState = INIT_STATE_SCHEMA_READY;
+  }
+
+  // Only seed admin when application is fully ready — never on an empty Worker database.
+  if (_initState === INIT_STATE_IMPORT_VERIFIED || _initState === INIT_STATE_APPLICATION_READY) {
+    seedAdmin();
+    _initState = INIT_STATE_APPLICATION_READY;
+    await setInitState(d1, INIT_STATE_APPLICATION_READY);
+  } else {
+    console.error('[DB] Init state not ready for admin seeding: ' + _initState);
+  }
+
   // Do NOT auto-persist seeded/empty state. Real mutations will persist via persistCritical().
 
   // Periodic safety net: push in-memory to Mongo every 3 min (Node only; Workers has no long-lived timers)
@@ -387,7 +515,8 @@ async function fillFromMongo() {
   ]);
 
   mem.users = users.filter(u => !u.deleted).map(userFromDoc);
-  mem.content = content.filter(c => !c.deleted).map(contentFromDoc);
+  // Preserve ALL historical content docs (incl. soft-deleted) in D1; listings hide deleted via filterDeleted().
+  mem.content = content.map(contentFromDoc);
   mem.episodes = eps.filter(e => !e.deleted).map(e => ({
     id: e.id ?? e.sqliteId, content_id: e.contentSqliteId, number: e.number || 1, season: e.season || 1,
     title: e.title || '', duration: e.duration || '', description: e.description || '',
@@ -452,10 +581,12 @@ function seedAdmin() {
   const adminEmail = (process.env.ADMIN_EMAIL || 'admin@prmovies.com').toLowerCase();
   const adminPass = process.env.ADMIN_PASSWORD || 'mohit8287819409.0';
   const existing = mem.users.find(u => u.email && u.email.toLowerCase() === adminEmail);
-  if (existing) {
+  if (existing || mem.users.some(u => u && u.role === 'admin')) {
     // Preserve existing admin accounts exactly as stored in production data.
+    // Never inject a default-password admin when a real admin already exists.
     return;
   }
+  if (IS_WORKERS && _durableSourceLoaded) return;
   const hash = bcrypt.hashSync(adminPass, 10);
   const now = new Date().toISOString();
   const admin = {
@@ -481,7 +612,7 @@ const users = {
     if (!email) return null;
     return mem.users.find(u => u.email && u.email.toLowerCase() === String(email).toLowerCase()) || null;
   },
-  create({ name, email, password = '', google_id = '', role = 'user', avatar = '', plan = 'free' }) {
+  async create({ name, email, password = '', google_id = '', role = 'user', avatar = '', plan = 'free' }) {
     if (this.findByEmail(email)) return null;
     const now = new Date().toISOString();
     const user = {
@@ -489,11 +620,13 @@ const users = {
       plan, plan_chosen: 0, banned: 0, joined_at: now, last_active: now, watch_time: 0, devices: 1,
     };
     mem.users.push(user);
-    (async () => {
-      try { await persistCritical('user.create', async db => { await stmtUpsertUser(db, user).run(); }); }
-      catch (e) { console.error('[D1] user.create failed:', e.message); }
-    })();
-    getMongo()?.syncUser(user).catch(() => {});
+    try { await persistCritical('user.create', async db => { await stmtUpsertUser(db, user).run(); }); }
+    catch (e) { 
+      const idx = mem.users.indexOf(user);
+      if (idx !== -1) mem.users.splice(idx, 1);
+      throw e; 
+    }
+    if (!IS_WORKERS) { getMongo()?.syncUser(user).catch(() => {}); }
     return user;
   },
   updateLastActive(id) {
@@ -504,41 +637,42 @@ const users = {
       try { await persistCritical('user.updateLastActive', async db => { await stmtUpsertUser(db, u).run(); }); }
       catch (e) { /* non-critical */ }
     })();
-    getMongo()?.syncUser(u).catch(() => {});
+    if (!IS_WORKERS) { getMongo()?.syncUser(u).catch(() => {}); }
   },
   count() { return mem.users.length; },
   premiumCount() { return mem.users.filter(u => u.plan === 'premium').length; },
   all() { return [...mem.users].sort((a, b) => b.id - a.id); },
   getAll() { return this.all(); },
-  update(id, data) {
+  async update(id, data) {
     const u = this.findById(id);
     if (!u) return;
+    const before = { ...u };
     for (const [k, v] of Object.entries(data)) {
       if (k === 'id' || v === undefined) continue;
       if (k === 'genres') continue;
       u[k] = v;
     }
-    (async () => {
-      try { await persistCritical('user.update', async db => { await stmtUpsertUser(db, u).run(); }); }
-      catch (e) { console.error('[D1] user.update failed:', e.message); }
-    })();
-    getMongo()?.syncUser(u).catch(() => {});
+    try { await persistCritical('user.update', async db => { await stmtUpsertUser(db, u).run(); }); }
+    catch (e) { Object.assign(u, before); throw e; }
+    if (!IS_WORKERS) { getMongo()?.syncUser(u).catch(() => {}); }
   },
-  delete(id) {
+  async delete(id) {
     const idx = mem.users.findIndex(u => u.id === Number(id));
     if (idx === -1) return;
+    const removed = mem.users[idx];
     mem.users.splice(idx, 1);
-    (async () => {
-      try {
-        await persistCritical('user.delete', async db => { await db.prepare('DELETE FROM app_users WHERE id=?1').bind(Number(id)).run(); });
-      } catch (e) { console.error('[D1] user.delete failed:', e.message); }
-    })();
+    try {
+      await persistCritical('user.delete', async db => { await db.prepare('DELETE FROM app_users WHERE id=?1').bind(Number(id)).run(); });
+    } catch (e) {
+      mem.users.splice(idx, 0, removed);
+      throw e;
+    }
     mem.watchlist = mem.watchlist.filter(w => w.user_id !== Number(id));
     mem.continueWatching = mem.continueWatching.filter(cw => cw.user_id !== Number(id));
     mem.comments = mem.comments.filter(c => c.user_id !== Number(id));
     mem.payments = mem.payments.filter(p => p.user_id !== Number(id));
     mem.userLikes = mem.userLikes.filter(l => l.user_id !== Number(id));
-    getMongo()?.deleteUser(id).catch(() => {});
+    if (!IS_WORKERS) { getMongo()?.deleteUser(id).catch(() => {}); }
   }
 };
 
@@ -588,14 +722,14 @@ const content = {
   },
   search(query, limit = 20) {
     const q = String(query || '').toLowerCase();
-    return mem.content
+    return filterDeleted(mem.content)
       .filter(c => !q || c.title?.toLowerCase().includes(q) || c.genre?.toLowerCase().includes(q) || c.cast?.toLowerCase().includes(q) || c.description?.toLowerCase().includes(q))
       .sort((a, b) => (b.rating || 0) - (a.rating || 0) || (b.popularity || 0) - (a.popularity || 0))
       .slice(0, limit)
-      .map(c => ({ ...c, genres: Array.isArray(c.genres) ? c.genres : tryParse(c.genres) }));
+      .map(normalizeContent);
   },
   list(type, { genre, sort, page = 1, limit = 30 } = {}) {
-    let items = type ? mem.content.filter(c => c.type === type) : [...mem.content];
+    let items = type ? filterDeleted(mem.content.filter(c => c.type === type)) : filterDeleted([...mem.content]);
     if (genre) items = items.filter(c => c.genre === genre);
     if (sort === 'rating') items.sort((a, b) => (b.rating || 0) - (a.rating || 0));
     else if (sort === 'year') items.sort((a, b) => (b.year || 0) - (a.year || 0));
@@ -608,7 +742,7 @@ const content = {
     return { items: pageItems, total, page, pages: Math.ceil(total / limit) };
   },
   genres(type) { return [...new Set(mem.content.filter(c => c.genre && c.type === type).map(c => c.genre))]; },
-  count(type) { return type ? mem.content.filter(c => c.type === type).length : mem.content.length; },
+  count(type) { return type ? filterDeleted(mem.content.filter(c => c.type === type)).length : filterDeleted(mem.content).length; },
   async delete(id) {
     const idx = mem.content.findIndex(c => c.id === Number(id));
     if (idx === -1) return;
@@ -639,13 +773,15 @@ const content = {
       cacheClear('content');
       throw e;
     }
-    const mongo = getMongo();
-    if (mongo) await mongo.deleteContent(id).catch(() => {});
+    if (!IS_WORKERS) {
+      const mongo = getMongo();
+      if (mongo) await mongo.deleteContent(id).catch(() => {});
+    }
   },
   all() {
     const cached = cacheGet('content:all');
     if (cached) return cached;
-    const items = mem.content.slice().sort((a, b) => b.id - a.id).map(c => ({ ...c, genres: Array.isArray(c.genres) ? c.genres : tryParse(c.genres) }));
+    const items = filterDeleted(mem.content.slice()).sort((a, b) => b.id - a.id).map(normalizeContent);
     cacheSet('content:all', items);
     return items;
   },
@@ -654,7 +790,7 @@ const content = {
     const cacheKey = 'content:type:' + type;
     const cached = cacheGet(cacheKey);
     if (cached) return cached;
-    const items = mem.content.filter(c => c.type === type).sort((a, b) => b.id - a.id).map(c => ({ ...c, genres: Array.isArray(c.genres) ? c.genres : tryParse(c.genres) }));
+    const items = filterDeleted(mem.content.filter(c => c.type === type)).sort((a, b) => b.id - a.id).map(normalizeContent);
     cacheSet(cacheKey, items);
     return items;
   },
@@ -670,14 +806,17 @@ const content = {
       director: data.director || '', language: data.language || 'en', popularity: data.popularity || 0,
       release_date: data.release_date || '', seasons: data.seasons || 0, episodes_count: data.episodes_count || 0,
       premium: data.premium ? 1 : 0, badge: data.badge || '', created_at: now, updated_at: now,
+      subtitle_tracks: Array.isArray(data.subtitle_tracks) ? data.subtitle_tracks : [],
     };
     await persistCritical('content.create', async db => {
       await db.batch([stmtBumpCounter(db, 'content', id), stmtUpsertContent(db, item)]);
     });
     mem.content.push(item);
     cacheClear('content');
-    const mongo = getMongo();
-    if (mongo) await mongo.syncContent(item).catch(() => {});
+    if (!IS_WORKERS) {
+      const mongo = getMongo();
+      if (mongo) await mongo.syncContent(item).catch(() => {});
+    }
     return item.id;
   },
   async update(id, data) {
@@ -700,8 +839,10 @@ const content = {
       cacheClear('content');
       throw e;
     }
-    const mongo = getMongo();
-    if (mongo) await mongo.syncContent(src).catch(() => {});
+    if (!IS_WORKERS) {
+      const mongo = getMongo();
+      if (mongo) await mongo.syncContent(src).catch(() => {});
+    }
   }
 };
 
@@ -726,6 +867,7 @@ const episodes = {
   find(contentId, season, number) {
     return mem.episodes.find(e => e.content_id === Number(contentId) && e.season === Number(season) && e.number === Number(number)) || null;
   },
+  all() { return mem.episodes.slice(); },
   async upsert(contentId, data) {
     let ep = this.find(contentId, data.season, data.number);
     let before = null;
@@ -755,8 +897,10 @@ const episodes = {
       if (created && allocatedId !== null && _nextId.episodes > allocatedId) _nextId.episodes = allocatedId;
       throw e;
     }
-    const mongo = getMongo();
-    if (mongo) mongo.syncEpisode(ep, contentId).catch(() => {});
+    if (!IS_WORKERS) {
+      const mongo = getMongo();
+      if (mongo) mongo.syncEpisode(ep, contentId).catch(() => {});
+    }
     return ep;
   },
   findById(id) {
@@ -780,61 +924,143 @@ const episodes = {
 
 // ===== WATCHLIST =====
 const watchlist = {
-  get(userId, type = 'watchlist') {
-    const ids = mem.watchlist.filter(w => w.user_id === Number(userId) && w.type === type)
-      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
-      .map(w => w.content_id);
-    return mem.content.filter(c => ids.includes(c.id))
-      .sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id))
-      .map(c => ({ ...c, genres: Array.isArray(c.genres) ? c.genres : tryParse(c.genres) }));
+  async get(userId, type = 'watchlist') {
+    const d1 = await ensureD1();
+    if (!d1) {
+      // Fallback to memory when D1 unavailable
+      const ids = mem.watchlist.filter(w => w.user_id === Number(userId) && w.type === type)
+        .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
+        .map(w => w.content_id);
+      return mem.content.filter(c => ids.includes(c.id))
+        .sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id))
+        .map(c => ({ ...c, genres: Array.isArray(c.genres) ? c.genres : tryParse(c.genres) }));
+    }
+    const rows = await d1.prepare("SELECT content_id FROM app_watchlist WHERE user_id=?1 AND type=?2 ORDER BY created_at DESC").bind(Number(userId), type).all();
+    const ids = (rows.results || []).map(r => r.content_id);
+    if (ids.length === 0) return [];
+    const placeholders = ids.map(() => '?').join(',');
+    const items = await d1.prepare(`SELECT id,type,data FROM app_content WHERE id IN (${placeholders})`).bind(...ids).all();
+    const contentMap = new Map((items.results || []).map(r => { const c = JSON.parse(r.data); return [c.id, { ...c, genres: Array.isArray(c.genres) ? c.genres : tryParse(c.genres) }]; }));
+    return ids.filter(id => contentMap.has(id)).map(id => contentMap.get(id));
   },
-  add(userId, contentId, type = 'watchlist') {
-    if (this.has(userId, contentId, type)) return;
-    mem.watchlist.push({ id: nextId('watchlist'), user_id: Number(userId), content_id: Number(contentId), type, created_at: new Date().toISOString() });
-    getMongo()?.syncWatchlist(Number(userId), Number(contentId), type, 'add').catch(() => {});
+  async add(userId, contentId, type = 'watchlist') {
+    if (await this.has(userId, contentId, type)) return;
+    const id = await allocateId('watchlist');
+    const now = new Date().toISOString();
+    const d1 = await ensureD1();
+    if (!d1) throw new Error('D1 binding unavailable (watchlist.add)');
+    try {
+      await d1.batch([stmtUpsertWatchlist(d1, { id, user_id: Number(userId), content_id: Number(contentId), type, created_at: now })]);
+    } catch (e) {
+      throw new Error('D1 write failed (watchlist.add): ' + e.message);
+    }
+    mem.watchlist.push({ id, user_id: Number(userId), content_id: Number(contentId), type, created_at: now });
+    if (!IS_WORKERS) { getMongo()?.syncWatchlist(Number(userId), Number(contentId), type, 'add').catch(() => {}); }
   },
-  remove(userId, contentId, type = 'watchlist') {
-    const before = mem.watchlist.length;
+  async remove(userId, contentId, type = 'watchlist') {
+    const existed = await this.has(userId, contentId, type);
+    if (!existed) return;
+    const d1 = await ensureD1();
+    if (!d1) throw new Error('D1 binding unavailable (watchlist.remove)');
+    try {
+      await d1.batch([stmtDeleteWatchlist(d1, Number(userId), Number(contentId), type)]);
+    } catch (e) {
+      throw new Error('D1 write failed (watchlist.remove): ' + e.message);
+    }
     mem.watchlist = mem.watchlist.filter(w => !(w.user_id === Number(userId) && w.content_id === Number(contentId) && w.type === type));
-    if (mem.watchlist.length !== before) getMongo()?.syncWatchlist(Number(userId), Number(contentId), type, 'remove').catch(() => {});
+    if (!IS_WORKERS && existed) { getMongo()?.syncWatchlist(Number(userId), Number(contentId), type, 'remove').catch(() => {}); }
   },
-  has(userId, contentId, type = 'watchlist') {
-    return mem.watchlist.some(w => w.user_id === Number(userId) && w.content_id === Number(contentId) && w.type === type);
+  async has(userId, contentId, type = 'watchlist') {
+    const d1 = await ensureD1();
+    if (!d1) {
+      return mem.watchlist.some(w => w.user_id === Number(userId) && w.content_id === Number(contentId) && w.type === type);
+    }
+    const row = await d1.prepare("SELECT id FROM app_watchlist WHERE user_id=?1 AND content_id=?2 AND type=?3").bind(Number(userId), Number(contentId), type).all();
+    return !!(row.results && row.results.length > 0);
   },
-  count(userId, type) {
-    return mem.watchlist.filter(w => w.user_id === Number(userId) && w.type === type).length;
+  async count(userId, type) {
+    const d1 = await ensureD1();
+    if (!d1) {
+      return mem.watchlist.filter(w => w.user_id === Number(userId) && w.type === type).length;
+    }
+    const row = await d1.prepare("SELECT COUNT(*) AS n FROM app_watchlist WHERE user_id=?1 AND type=?2").bind(Number(userId), type).all();
+    return Number((row.results && row.results[0] && row.results[0].n) || 0);
   }
 };
 
 // ===== CONTINUE WATCHING =====
 const continueWatching = {
-  get(userId) {
-    const rows = mem.continueWatching.filter(cw => cw.user_id === Number(userId))
-      .sort((a, b) => new Date(b.last_watched) - new Date(a.last_watched));
+  async get(userId) {
+    const d1 = await ensureD1();
+    if (!d1) {
+      const rows = mem.continueWatching.filter(cw => cw.user_id === Number(userId))
+        .sort((a, b) => new Date(b.last_watched) - new Date(a.last_watched));
+      const seen = new Set();
+      return rows.filter(row => {
+        const key = row.tmdb_id + ':' + row.type;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      }).slice(0, 10);
+    }
+    const rows = await d1.prepare("SELECT id,user_id,tmdb_id,type,title,poster,genre,duration,progress,current_time,last_watched FROM app_continue_watching WHERE user_id=?1 ORDER BY last_watched DESC").bind(Number(userId)).all();
+    const items = (rows.results || []).map(r => ({
+      id: r.id, user_id: r.user_id, tmdb_id: r.tmdb_id, type: r.type, title: r.title, poster: r.poster, genre: r.genre, duration: r.duration, progress: r.progress, current_time: r.current_time, last_watched: r.last_watched
+    }));
     const seen = new Set();
-    return rows.filter(row => {
+    return items.filter(row => {
       const key = row.tmdb_id + ':' + row.type;
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
     }).slice(0, 10);
   },
-  upsert(userId, tmdbId, type, title, poster, genre, duration, progress) {
-    let cw = mem.continueWatching.find(x => x.user_id === Number(userId) && x.tmdb_id === Number(tmdbId) && x.type === type);
-    const now = new Date().toISOString();
-    if (cw) {
-      cw.title = title || ''; cw.poster = poster || ''; cw.genre = genre || '';
-      cw.duration = duration || ''; cw.progress = progress || 0; cw.last_watched = now;
-    } else {
-      cw = { id: nextId('continue_watching'), user_id: Number(userId), tmdb_id: Number(tmdbId), type, title: title || '', poster: poster || '', genre: genre || '', duration: duration || '', progress: progress || 0, last_watched: now, current_time: 0 };
-      mem.continueWatching.push(cw);
+  async upsert(userId, tmdbId, type, title, poster, genre, duration, progress) {
+    const d1 = await ensureD1();
+    if (!d1) throw new Error('D1 binding unavailable (continueWatching.upsert)');
+    let existing = null;
+    try {
+      const row = await d1.prepare("SELECT id FROM app_continue_watching WHERE user_id=?1 AND tmdb_id=?2 AND type=?3").bind(Number(userId), Number(tmdbId), type).all();
+      existing = row.results && row.results[0] ? row.results[0].id : null;
+    } catch (e) {
+      throw new Error('D1 read failed (continueWatching.upsert): ' + e.message);
     }
-    getMongo()?.syncContinueWatching(Number(userId), { tmdb_id: Number(tmdbId), type, title, poster, genre, duration, progress }, 'upsert').catch(() => {});
+    const now = new Date().toISOString();
+    const item = {
+      id: existing || await allocateId('continue_watching'),
+      user_id: Number(userId),
+      tmdb_id: Number(tmdbId),
+      type,
+      title: title || '',
+      poster: poster || '',
+      genre: genre || '',
+      duration: duration || '',
+      progress: progress || 0,
+      current_time: 0,
+      last_watched: now
+    };
+    try {
+      await d1.batch([stmtUpsertContinueWatching(d1, item)]);
+    } catch (e) {
+      throw new Error('D1 write failed (continueWatching.upsert): ' + e.message);
+    }
+    // Update in-memory cache
+    const idx = mem.continueWatching.findIndex(x => x.user_id === Number(userId) && x.tmdb_id === Number(tmdbId) && x.type === type);
+    if (idx !== -1) mem.continueWatching[idx] = { ...item };
+    else mem.continueWatching.push({ ...item });
+    if (!IS_WORKERS) { getMongo()?.syncContinueWatching(Number(userId), { tmdb_id: Number(tmdbId), type, title: item.title, poster: item.poster, genre: item.genre, duration: item.duration, progress: item.progress }, 'upsert').catch(() => {}); }
+    return item;
   },
-  remove(userId, tmdbId) {
-    const before = mem.continueWatching.length;
+  async remove(userId, tmdbId) {
+    const d1 = await ensureD1();
+    if (!d1) throw new Error('D1 binding unavailable (continueWatching.remove)');
+    try {
+      await d1.batch([stmtDeleteContinueWatching(d1, Number(userId), Number(tmdbId), 'movie'), stmtDeleteContinueWatching(d1, Number(userId), Number(tmdbId), 'series'), stmtDeleteContinueWatching(d1, Number(userId), Number(tmdbId), 'anime')]);
+    } catch (e) {
+      throw new Error('D1 write failed (continueWatching.remove): ' + e.message);
+    }
     mem.continueWatching = mem.continueWatching.filter(cw => !(cw.user_id === Number(userId) && cw.tmdb_id === Number(tmdbId)));
-    if (mem.continueWatching.length !== before) getMongo()?.syncContinueWatching(Number(userId), { tmdb_id: Number(tmdbId) }, 'remove').catch(() => {});
+    if (!IS_WORKERS) { getMongo()?.syncContinueWatching(Number(userId), { tmdb_id: Number(tmdbId) }, 'remove').catch(() => {}); }
   }
 };
 
@@ -877,7 +1103,7 @@ const payments = {
   add(userId, amount, plan, method = 'UPI', status = 'completed') {
     const txId = 'TXN' + Date.now().toString(36).toUpperCase();
     mem.payments.push({ id: nextId('payments'), user_id: Number(userId), amount, plan, method, status, transaction_id: txId, date: new Date().toISOString() });
-    getMongo()?.syncPayment({ user_id: Number(userId), amount, plan, method, status, transaction_id: txId }).catch(() => {});
+    if (!IS_WORKERS) { getMongo()?.syncPayment({ user_id: Number(userId), amount, plan, method, status, transaction_id: txId }).catch(() => {}); }
   },
   all() {
     const pay = mem.payments.slice().sort((a, b) => b.id - a.id);
@@ -907,7 +1133,7 @@ const comments = {
     mem.comments.push(item);
     const u = users.findById(userId);
     item.user_name = u ? u.name : '';
-    getMongo()?.syncComment(item).catch(() => {});
+    if (!IS_WORKERS) { getMongo()?.syncComment(item).catch(() => {}); }
     return item;
   },
   findById(id) {
@@ -922,12 +1148,12 @@ const comments = {
     c.likes = (c.likes || 0) + 1;
     const u = users.findById(c.user_id);
     const item = { ...c, user_name: c.user_name || (u ? u.name : '') };
-    getMongo()?.syncComment(item).catch(() => {});
+    if (!IS_WORKERS) { getMongo()?.syncComment(item).catch(() => {}); }
   },
   delete(id, userId) {
     const before = mem.comments.length;
     mem.comments = mem.comments.filter(c => !(c.id === Number(id) && c.user_id === Number(userId)));
-    if (mem.comments.length !== before) getMongo()?.deleteComment(id).catch(() => {});
+    if (!IS_WORKERS && mem.comments.length !== before) { getMongo()?.deleteComment(id).catch(() => {}); }
   },
   count(contentId) { return mem.comments.filter(c => c.content_id === Number(contentId)).length; }
 };
@@ -937,7 +1163,7 @@ const logs = {
   add(type, message, admin = 'System') {
     mem.logs.unshift({ id: nextId('logs'), type, message, admin, timestamp: new Date().toISOString() });
     if (mem.logs.length > 200) mem.logs.length = 200;
-    getMongo()?.logActivity(type, message, null, { admin }).catch(() => {});
+    if (!IS_WORKERS) { getMongo()?.logActivity(type, message, null, { admin }).catch(() => {}); }
   },
   all(limit = 100) { return mem.logs.slice(0, limit); },
   getAll() { return this.all(); },
@@ -1002,23 +1228,54 @@ const otp = {
 
 // ===== USER LIKES =====
 const userLikes = {
-  get(userId, contentId) {
-    const l = mem.userLikes.find(x => x.user_id === Number(userId) && x.content_id === Number(contentId));
-    return l ? l.type : null;
+  async get(userId, contentId) {
+    const d1 = await ensureD1();
+    if (!d1) {
+      const l = mem.userLikes.find(x => x.user_id === Number(userId) && x.content_id === Number(contentId));
+      return l ? l.type : null;
+    }
+    const row = await d1.prepare("SELECT type FROM app_user_likes WHERE user_id=?1 AND content_id=?2").bind(Number(userId), Number(contentId)).all();
+    return (row.results && row.results[0]) ? row.results[0].type : null;
   },
-  getCounts(contentId) {
-    const arr = mem.userLikes.filter(x => x.content_id === Number(contentId));
-    return { likes: arr.filter(x => x.type === 'like').length, dislikes: arr.filter(x => x.type === 'dislike').length };
+  async getCounts(contentId) {
+    const d1 = await ensureD1();
+    if (!d1) {
+      const arr = mem.userLikes.filter(x => x.content_id === Number(contentId));
+      return { likes: arr.filter(x => x.type === 'like').length, dislikes: arr.filter(x => x.type === 'dislike').length };
+    }
+    const likesRow = await d1.prepare("SELECT COUNT(*) AS n FROM app_user_likes WHERE content_id=?1 AND type='like'").bind(Number(contentId)).all();
+    const dislikeRow = await d1.prepare("SELECT COUNT(*) AS n FROM app_user_likes WHERE content_id=?1 AND type='dislike'").bind(Number(contentId)).all();
+    return {
+      likes: Number((likesRow.results && likesRow.results[0] && likesRow.results[0].n) || 0),
+      dislikes: Number((dislikeRow.results && dislikeRow.results[0] && dislikeRow.results[0].n) || 0)
+    };
   },
-  toggle(userId, contentId, type) {
-    const idx = mem.userLikes.findIndex(x => x.user_id === Number(userId) && x.content_id === Number(contentId));
-    if (idx !== -1 && mem.userLikes[idx].type === type) {
-      mem.userLikes.splice(idx, 1);
-      getMongo()?.deleteUserLike(Number(userId), Number(contentId)).catch(() => {});
+  async toggle(userId, contentId, type) {
+    const d1 = await ensureD1();
+    if (!d1) throw new Error('D1 binding unavailable (userLikes.toggle)');
+    const existing = await this.get(userId, contentId);
+    if (existing === type) {
+      // Remove the like
+      try {
+        await d1.batch([stmtDeleteUserLike(d1, Number(userId), Number(contentId))]);
+      } catch (e) {
+        throw new Error('D1 write failed (userLikes.toggle remove): ' + e.message);
+      }
+      mem.userLikes = mem.userLikes.filter(x => !(x.user_id === Number(userId) && x.content_id === Number(contentId)));
+      if (!IS_WORKERS) { getMongo()?.deleteUserLike(Number(userId), Number(contentId)).catch(() => {}); }
     } else {
-      if (idx !== -1) mem.userLikes.splice(idx, 1);
-      mem.userLikes.push({ user_id: Number(userId), content_id: Number(contentId), type });
-      getMongo()?.syncUserLike({ user_id: Number(userId), content_id: Number(contentId), type }).catch(() => {});
+      // Upsert the like
+      const id = await allocateId('userLikes');
+      const now = new Date().toISOString();
+      const item = { id, user_id: Number(userId), content_id: Number(contentId), type, created_at: now };
+      try {
+        await d1.batch([stmtUpsertUserLike(d1, item)]);
+      } catch (e) {
+        throw new Error('D1 write failed (userLikes.toggle add): ' + e.message);
+      }
+      mem.userLikes = mem.userLikes.filter(x => !(x.user_id === Number(userId) && x.content_id === Number(contentId)));
+      mem.userLikes.push({ ...item });
+      if (!IS_WORKERS) { getMongo()?.syncUserLike({ user_id: Number(userId), content_id: Number(contentId), type }).catch(() => {}); }
     }
     return this.getCounts(contentId);
   }

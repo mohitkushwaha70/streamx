@@ -35,7 +35,7 @@ function toProxyUrl(url) {
   return `/stream/hf/${encodeURIComponent(url)}`;
 }
 
-router.get('/:type/:id', (req, res) => {
+router.get('/:type/:id', async (req, res) => {
   const isAdmin = req.session.user ? req.session.user.role === 'admin' : false;
 
   const { type, id } = req.params;
@@ -64,9 +64,12 @@ router.get('/:type/:id', (req, res) => {
     }
   }
 
-  // Apply proxy only to our dataset HuggingFace URLs, pass others direct
+  // Do NOT proxy HuggingFace URLs through Cloudflare Workers.
+// Cloudflare Workers blocks outbound fetches returning video/mp4 content type.
+// Pass the direct URL (download=true already stripped by cleanUrl) so the
+// browser can follow HF's redirect to the CDN which has CORS * and inline disposition.
   if (videoUrl && videoUrl.includes('huggingface.co')) {
-    videoUrl = toProxyUrl(videoUrl);
+    // Keep direct URL - already cleaned by cleanUrl() above
   }
 
   // Update item with resolved video URL
@@ -75,11 +78,15 @@ router.get('/:type/:id', (req, res) => {
   // Track continue watching
   if (req.session.user) {
     const cwType = item.type === 'anime' ? 'anime' : item.type === 'series' ? 'series' : 'movie';
-    db.continueWatching.upsert(
-      req.session.user.id, item.tmdb_id || item.id, cwType,
-      item.title, item.poster, item.genre, item.duration || (item.seasons ? item.seasons + ' Seasons' : ''),
-      0
-    );
+    try {
+      await db.continueWatching.upsert(
+        req.session.user.id, item.tmdb_id || item.id, cwType,
+        item.title, item.poster, item.genre, item.duration || (item.seasons ? item.seasons + ' Seasons' : ''),
+        0
+      );
+    } catch (e) {
+      // Non-fatal: continue watching tracking failure should not block playback
+    }
   }
 
   // Load episodes for series
@@ -87,12 +94,10 @@ router.get('/:type/:id', (req, res) => {
   let currentEpisode = null;
   if (item.type === 'series' || item.type === 'anime') {
     episodes = db.episodes.findByContent(item.id);
-    // Proxy episode video URLs - clean download=true from all, proxy only our dataset
+    // Clean episode video URLs - strip download=true, keep direct HuggingFace URLs (no proxy on Workers)
     episodes.forEach(e => {
       e.videoUrl = cleanUrl(e.video_url || '');
-      if (e.videoUrl && e.videoUrl.includes('huggingface.co')) {
-        e.videoUrl = toProxyUrl(e.videoUrl);
-      }
+      // Keep direct HF URL - no proxy on Workers
     });
     currentEpisode = episodes.find(e => e.number === ep) || episodes[0] || null;
     if (currentEpisode) {
@@ -113,17 +118,27 @@ router.get('/:type/:id', (req, res) => {
 
   const userStatus = {};
   if (req.session.user) {
-    userStatus.inWatchlist = db.watchlist.has(req.session.user.id, item.id, 'watchlist');
-    const likeCounts = db.userLikes.getCounts(item.id);
-    userStatus.likes = likeCounts.likes;
-    userStatus.dislikes = likeCounts.dislikes;
-    userStatus.userLike = db.userLikes.get(req.session.user.id, item.id);
+    try {
+      userStatus.inWatchlist = await db.watchlist.has(req.session.user.id, item.id, 'watchlist');
+      const likeCounts = await db.userLikes.getCounts(item.id);
+      userStatus.likes = likeCounts.likes;
+      userStatus.dislikes = likeCounts.dislikes;
+      userStatus.userLike = await db.userLikes.get(req.session.user.id, item.id);
+    } catch (e) {
+      userStatus.inWatchlist = false;
+      userStatus.likes = 0;
+      userStatus.dislikes = 0;
+      userStatus.userLike = null;
+    }
   }
+
+  // Pass subtitle tracks to player
+  const subtitleTracks = Array.isArray(item.subtitle_tracks) ? item.subtitle_tracks : [];
 
   res.render('player', {
     item, type: item.type, related, episodes, currentEpisode, ep, trending,
     totalSeasons: item.seasons || 1, currentSeason: season, shareUrl,
-    streaming: {}, userStatus
+    streaming: {}, userStatus, subtitleTracks
   });
 });
 

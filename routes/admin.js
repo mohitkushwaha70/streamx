@@ -646,25 +646,6 @@ router.get('/upload', (req, res) => {
   res.render('admin/upload', { uploadedMovies: allContent });
 });
 
-router.get('/bulk-import', (req, res) => {
-  const crypto = require('crypto');
-  if (!req.session.bulkCsrfToken) req.session.bulkCsrfToken = crypto.randomBytes(24).toString('hex');
-  res.render('admin/bulk-import', {
-    active: 'bulk-import',
-    bulkCsrfToken: req.session.bulkCsrfToken,
-    maxBatchSize: require('../services/bulk-import/config').getConfig().MAX_BATCH_SIZE
-  });
-});
-
-router.get('/bulk-hf-upload', (req, res) => {
-  const crypto = require('crypto');
-  if (!req.session.bulkHfCsrfToken) req.session.bulkHfCsrfToken = crypto.randomBytes(24).toString('hex');
-  res.render('admin/bulk-hf-upload', {
-    active: 'bulk-hf-upload',
-    bulkHfCsrfToken: req.session.bulkHfCsrfToken,
-  });
-});
-
 router.post('/upload', asyncHandler(async (req, res) => {
   const { title, genre, year, rating, videoUrl, videoType, poster, backdrop, description, duration, type: contentType, premium, cast, director, language } = req.body;
   if (!title || !videoUrl) {

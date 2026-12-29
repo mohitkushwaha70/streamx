@@ -2,20 +2,32 @@ const express = require('express');
 const router = express.Router();
 const db = require('../services/database');
 
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   const allContent = db.content.getAll();
 
   const allMovies = allContent.filter(c => c.type === 'movie');
   const allSeries = allContent.filter(c => c.type === 'series' || c.type === 'anime');
 
   const heroPool = allContent.filter(c => c.video_url || c.video_type);
-  const heroMovies = heroPool.length > 0
-    ? heroPool.sort((a, b) => (b.rating || 0) - (a.rating || 0)).slice(0, 5).map(m => ({
+  let heroMovies = [];
+  if (heroPool.length > 0) {
+    const sorted = heroPool.sort((a, b) => (b.rating || 0) - (a.rating || 0)).slice(0, 5);
+    if (req.session.user) {
+      heroMovies = await Promise.all(sorted.map(async (m) => ({
         ...m,
         backdrop: m.backdrop || (m.poster ? m.poster : ''),
-        inWatchlist: req.session.user ? db.watchlist.has(req.session.user.id, m.id, 'watchlist') : false,
-      }))
-    : [{ id: '', title: 'PrMovies', genre: '', year: 2026, rating: 0, duration: '', description: 'Your favorite streaming platform.', poster: '', backdrop: '', premium: false }];
+        inWatchlist: await db.watchlist.has(req.session.user.id, m.id, 'watchlist')
+      })));
+    } else {
+      heroMovies = sorted.map(m => ({
+        ...m,
+        backdrop: m.backdrop || (m.poster ? m.poster : ''),
+        inWatchlist: false
+      }));
+    }
+  } else {
+    heroMovies = [{ id: '', title: 'PrMovies', genre: '', year: 2026, rating: 0, duration: '', description: 'Your favorite streaming platform.', poster: '', backdrop: '', premium: false }];
+  }
 
   const trending = allMovies.slice(0, 10);
   const newReleases = allMovies.filter(m => m.badge === 'new').slice(0, 8);
@@ -23,7 +35,11 @@ router.get('/', (req, res) => {
 
   let continueWatching = [];
   if (req.session.user) {
-    continueWatching = db.continueWatching.get(req.session.user.id).slice(0, 8);
+    try {
+      continueWatching = (await db.continueWatching.get(req.session.user.id)).slice(0, 8);
+    } catch (e) {
+      continueWatching = [];
+    }
   }
   const top10 = topRated;
   const trendingSeries = allSeries.slice(0, 8);

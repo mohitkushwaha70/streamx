@@ -10,16 +10,22 @@ router.get('/', (req, res) => {
   res.render('series-list', { series, genres, currentGenre: genre });
 });
 
-router.get('/:id', (req, res) => {
+router.get('/:id', async (req, res) => {
   const item = db.content.findById(parseInt(req.params.id));
   if (!item || (item.type !== 'series' && item.type !== 'anime')) return res.redirect('/series');
   const episodes = db.episodes.findByContent(item.id);
   const related = db.content.list('series', { genre: item.genre, limit: 8 }).items.filter(s => s.id !== item.id);
   const userStatus = {};
   if (req.session.user) {
-    userStatus.inWatchlist = db.watchlist.has(req.session.user.id, item.id, 'watchlist');
-    userStatus.inFavorite = db.watchlist.has(req.session.user.id, item.id, 'favorite');
-    userStatus.inSaved = db.watchlist.has(req.session.user.id, item.id, 'saved');
+    try {
+      userStatus.inWatchlist = await db.watchlist.has(req.session.user.id, item.id, 'watchlist');
+      userStatus.inFavorite = await db.watchlist.has(req.session.user.id, item.id, 'favorite');
+      userStatus.inSaved = await db.watchlist.has(req.session.user.id, item.id, 'saved');
+    } catch (e) {
+      userStatus.inWatchlist = false;
+      userStatus.inFavorite = false;
+      userStatus.inSaved = false;
+    }
   }
   res.render('detail', { item: { ...item, episodes }, type: item.type, related, streaming: {}, userStatus });
 });

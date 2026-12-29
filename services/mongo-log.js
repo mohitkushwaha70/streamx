@@ -6,6 +6,9 @@ function getMongoUri() {
   return envBridge.MONGODB_URI || envBridge.MONGO_URL || envBridge.DATABASE_URL || envBridge.MONGODB_URL ||
     process.env.MONGODB_URI || process.env.MONGO_URL || process.env.DATABASE_URL || process.env.MONGODB_URL || '';
 }
+function getMongoDbName() {
+  return envBridge.MONGODB_DB || envBridge.MONGO_DB || process.env.MONGODB_DB || process.env.MONGO_DB || 'streamx';
+}
 let client = null;
 let _db = null;
 let _connected = false;
@@ -29,7 +32,7 @@ async function getDb() {
         socketTimeoutMS: 30000,
       });
       await client.connect();
-      _db = client.db('prmovies');
+      _db = client.db(getMongoDbName());
       _connected = true;
       _lastUri = uri;
       console.log('[MongoDB] Connected');

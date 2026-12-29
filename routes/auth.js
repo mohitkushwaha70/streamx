@@ -141,7 +141,7 @@ router.post('/register', async (req, res) => {
   }
 
   const hash = await bcrypt.hash(password, 10);
-  const newUser = db.users.create({
+  const newUser = await db.users.create({
     name, email, password: hash,
     role: 'user', avatar: name.charAt(0).toUpperCase(), plan: 'free'
   });
@@ -171,16 +171,19 @@ router.get('/choose-plan', (req, res) => {
   res.redirect('/pricing');
 });
 
-router.post('/choose-plan', (req, res) => {
-  if (!req.session.user) return res.redirect('/auth/login');
-  const { plan } = req.body;
-  if (plan !== 'free') return res.redirect('/pricing');
-
-  db.users.update(req.session.user.id, { plan: 'free', plan_chosen: 1 });
-  req.session.user.plan = 'free';
-  req.session.user.plan_chosen = 1;
-
-  res.redirect('/');
+router.post('/choose-plan', async (req, res) => {
+  try {
+    if (!req.session.user) return res.redirect('/auth/login');
+    const { plan } = req.body;
+    if (plan !== 'free') return res.redirect('/pricing');
+    await db.users.update(req.session.user.id, { plan: 'free', plan_chosen: 1 });
+    req.session.user.plan = 'free';
+    req.session.user.plan_chosen = 1;
+    res.redirect('/');
+  } catch (e) {
+    req.session.error = 'Failed to update plan.';
+    res.redirect('/pricing');
+  }
 });
 
 // ===== GOOGLE OAUTH =====
@@ -244,7 +247,7 @@ router.get('/google/callback', async (req, res) => {
     const isNew = !user;
 
     if (!user) {
-      user = db.users.create({
+      user = await db.users.create({
         name: profile.name,
         email: profile.email,
         password: '',

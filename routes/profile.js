@@ -25,28 +25,38 @@ function getAvatarMap() {
   return map;
 }
 
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   if (!req.session.user) return res.redirect('/auth/login');
   const userId = req.session.user.id;
-  const userWatchlist = db.watchlist.get(userId, 'watchlist').slice(0, 6);
-  const userFavorites = db.watchlist.get(userId, 'favorite').slice(0, 6);
-  const userSaved = db.watchlist.get(userId, 'saved').slice(0, 6);
-  const continueWatching = db.continueWatching.get(userId).slice(0, 6);
-  const avatarMap = getAvatarMap();
-  res.render('profile', {
-    userWatchlist, userFavorites, userSaved, continueWatching,
-    avatars, categories, avatarMap
-  });
+  try {
+    const userWatchlist = (await db.watchlist.get(userId, 'watchlist')).slice(0, 6);
+    const userFavorites = (await db.watchlist.get(userId, 'favorite')).slice(0, 6);
+    const userSaved = (await db.watchlist.get(userId, 'saved')).slice(0, 6);
+    const continueWatching = (await db.continueWatching.get(userId)).slice(0, 6);
+    const avatarMap = getAvatarMap();
+    res.render('profile', {
+      userWatchlist, userFavorites, userSaved, continueWatching,
+      avatars, categories, avatarMap
+    });
+  } catch (e) {
+    req.session.error = 'Failed to load profile: ' + e.message;
+    res.redirect('/');
+  }
 });
 
-router.post('/', (req, res) => {
+router.post('/', async (req, res) => {
   if (!req.session.user) return res.redirect('/auth/login');
   const { name, avatar } = req.body;
   const updates = {};
   if (name && name.trim()) updates.name = name.trim();
   if (avatar && avatar.trim() && avatar.trim().length > 1) updates.avatar = avatar.trim();
   if (Object.keys(updates).length > 0) {
-    db.users.update(req.session.user.id, updates);
+    try {
+      await db.users.update(req.session.user.id, updates);
+    } catch (e) {
+      req.session.error = 'Failed to update profile: ' + e.message;
+      return res.redirect('/profile');
+    }
     if (updates.name) req.session.user.name = updates.name;
     if (updates.avatar) req.session.user.avatar = updates.avatar;
     req.session.success = 'Profile updated!';
@@ -74,7 +84,7 @@ router.post('/avatar', (req, res) => {
       var avatarUrl = 'data:' + mime + ';base64,' + fileData.toString('base64');
 
       var userId = req.session.user.id;
-      db.users.update(userId, { avatar: avatarUrl });
+      await db.users.update(userId, { avatar: avatarUrl });
       req.session.user.avatar = avatarUrl;
 
       res.json({ success: true, avatar: avatarUrl });
@@ -84,7 +94,7 @@ router.post('/avatar', (req, res) => {
   });
 });
 
-router.post('/avatar/select', (req, res) => {
+router.post('/avatar/select', async (req, res) => {
   if (!req.session.user) return res.status(401).json({ success: false, error: 'Login required' });
   const { avatarId } = req.body;
   if (!avatarId) return res.status(400).json({ success: false, error: 'No avatar selected.' });
@@ -92,7 +102,7 @@ router.post('/avatar/select', (req, res) => {
   const found = avatars.find(function(a) { return a.id === avatarId; });
   if (!found) return res.status(400).json({ success: false, error: 'Invalid avatar.' });
 
-  db.users.update(req.session.user.id, { avatar: avatarId });
+  await db.users.update(req.session.user.id, { avatar: avatarId });
   req.session.user.avatar = avatarId;
 
   res.json({ success: true, avatar: avatarId, svg: found.svg });

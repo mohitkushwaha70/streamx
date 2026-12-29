@@ -80,8 +80,14 @@
         </div>
         <div class="form-group" style="background: rgba(59,130,246,0.1); border: 1px solid rgba(59,130,246,0.3); border-radius: 8px; padding: 12px 16px; margin-bottom: 16px;">
           <p style="margin: 0; font-size: 0.85rem; color: var(--text-muted);">
-            <strong style="color: #3b82f6;">Tip:</strong> Paste a YouTube URL and select "Auto Detect" — it will auto-embed. For direct MP4 files, paste the .mp4 link. You can also embed any video URL (Vimeo, Dailymotion, etc.)
+            <strong style="color: #3b82f6;">Tip:</strong> Paste any video URL — YouTube, Hugging Face MP4, Rumble HLS, or direct MP4/M3U8 links are all supported. The source type is detected automatically.
           </p>
+          <div id="sourceDetection" style="margin-top: 8px; font-size: 0.8rem; color: var(--text2); display: none;">
+            <div style="display: flex; gap: 16px;">
+              <span><strong>Provider:</strong> <span id="detectedProvider">-</span></span>
+              <span><strong>Format:</strong> <span id="detectedFormat">-</span></span>
+            </div>
+          </div>
         </div>
         <div class="form-group">
           <label class="checkbox-label">
@@ -100,5 +106,59 @@
     </div>
   </main>
 </div>
+
+<script>
+(function(){
+  var videoUrlInput = document.querySelector('input[name="videoUrl"]');
+  var videoTypeSelect = document.querySelector('select[name="videoType"]');
+  var detectionBox = document.getElementById('sourceDetection');
+  var providerEl = document.getElementById('detectedProvider');
+  var formatEl = document.getElementById('detectedFormat');
+
+  if(!videoUrlInput) return;
+
+  function detectSource(url){
+    if(!url) return { provider: '-', format: '-' };
+    var u;
+    try { u = new URL(url); } catch(e) { return { provider: 'Invalid', format: '-' }; }
+    var host = u.hostname.toLowerCase();
+    var pathname = u.pathname.toLowerCase();
+    var lastPart = pathname.split('/').pop();
+    var ext = '';
+    var dotIdx = lastPart.lastIndexOf('.');
+    if(dotIdx >= 0) ext = lastPart.substring(dotIdx).toLowerCase();
+
+    if(host.includes('youtube.com') || host.includes('youtu.be')){
+      return { provider: 'YouTube', format: 'Embed' };
+    }
+    if(host.includes('huggingface.co') || host.includes('hf.co')){
+      return { provider: 'Hugging Face', format: ext === '.m3u8' ? 'HLS' : 'MP4' };
+    }
+    if(host.includes('rumble.com') || host.includes('rumble.cloud')){
+      return { provider: 'Rumble', format: ext === '.m3u8' ? 'HLS' : 'MP4' };
+    }
+    if(ext === '.mp4') return { provider: 'Direct', format: 'MP4' };
+    if(ext === '.m3u8') return { provider: 'Direct', format: 'HLS' };
+    return { provider: 'Direct', format: 'Unknown' };
+  }
+
+  function updateDetection(){
+    var url = videoUrlInput.value.trim();
+    var det = detectSource(url);
+    providerEl.textContent = det.provider;
+    formatEl.textContent = det.format;
+    detectionBox.style.display = url ? 'flex' : 'none';
+    if(url && videoTypeSelect.value === 'auto'){
+      if(det.format === 'Embed') videoTypeSelect.value = 'youtube';
+      else if(det.format === 'HLS') videoTypeSelect.value = 'mp4';
+      else if(det.format === 'MP4') videoTypeSelect.value = 'mp4';
+    }
+  }
+
+  videoUrlInput.addEventListener('input', updateDetection);
+  videoUrlInput.addEventListener('change', updateDetection);
+  updateDetection();
+})();
+</script>
 
 

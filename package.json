@@ -25,7 +25,6 @@
   },
   "scripts": {
     "start": "node server.js",
-    "bulk-worker": "node bulk-worker.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "overrides": {

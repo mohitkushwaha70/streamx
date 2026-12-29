@@ -374,10 +374,6 @@ svg:not([width]){width:22px;height:22px;flex-shrink:0}
           <svg id="unlikeBtnIcon" viewBox="0 0 24 24" fill="<%= _ud ? 'currentColor' : 'none' %>" stroke="currentColor" stroke-width="2" width="17" height="17"><path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3H14zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg>
           <span class="unlike-text">Unlike</span> <span class="sx-dislike-count" id="dislikeCount"><%= _dc %></span>
         </button>
-        <button type="button" class="sx-act glass" id="unlikeBtn" data-active="<%= _ud ? '1' : '0' %>" aria-pressed="<%= _ud ? 'true' : 'false' %>" aria-label="Unlike">
-          <svg id="unlikeIcon" viewBox="0 0 24 24" fill="<%= _ud ? 'currentColor' : 'none' %>" stroke="currentColor" stroke-width="2" width="17" height="17"><path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3H14zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg>
-          <span class="unlike-text">Unlike</span> <span class="sx-dislike-count" id="dislikeCount"><%= _dc %></span>
-        </button>
       </div>
     </div>
 
@@ -1060,8 +1056,7 @@ svg:not([width]){width:22px;height:22px;flex-shrink:0}
   }
   function buildSpeedMenu(){
     speedOptions.innerHTML = '';
-    var rates = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
-    if(supportsRate(3)) rates.push(3);
+    var rates = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 3];
     rates.forEach(function(s){
       var active = s === _speed;
       var item = document.createElement('div');

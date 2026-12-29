@@ -367,8 +367,12 @@ svg:not([width]){width:22px;height:22px;flex-shrink:0}
           <span id="myListText">My List</span>
         </button>
         <button type="button" class="sx-act glass" id="likeBtn" data-active="<%= _ul ? '1' : '0' %>" aria-pressed="<%= _ul ? 'true' : 'false' %>" aria-label="Like">
-          <svg id="likeIcon" viewBox="0 0 24 24" fill="<%= _ul ? 'currentColor' : 'none' %>" stroke="currentColor" stroke-width="2" width="17" height="17"><path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3H14zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg>
+          <svg id="likeBtnIcon" viewBox="0 0 24 24" fill="<%= _ul ? 'currentColor' : 'none' %>" stroke="currentColor" stroke-width="2" width="17" height="17"><path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3H14zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg>
           <span class="like-text">Like</span> <span class="sx-like-count" id="likeCount"><%= _lc %></span>
+        </button>
+        <button type="button" class="sx-act glass" id="unlikeBtn" data-active="<%= _ud ? '1' : '0' %>" aria-pressed="<%= _ud ? 'true' : 'false' %>" aria-label="Unlike">
+          <svg id="unlikeBtnIcon" viewBox="0 0 24 24" fill="<%= _ud ? 'currentColor' : 'none' %>" stroke="currentColor" stroke-width="2" width="17" height="17"><path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3H14zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg>
+          <span class="unlike-text">Unlike</span> <span class="sx-dislike-count" id="dislikeCount"><%= _dc %></span>
         </button>
         <button type="button" class="sx-act glass" id="unlikeBtn" data-active="<%= _ud ? '1' : '0' %>" aria-pressed="<%= _ud ? 'true' : 'false' %>" aria-label="Unlike">
           <svg id="unlikeIcon" viewBox="0 0 24 24" fill="<%= _ud ? 'currentColor' : 'none' %>" stroke="currentColor" stroke-width="2" width="17" height="17"><path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3H14zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg>
